@@ -251,6 +251,15 @@ impl std::hash::Hash for SettingsDto {
         self.schedule_upload_limit_kib.hash(state);
         self.auto_shutdown.hash(state);
         self.autostart.hash(state);
+        // Поля, добавленные в 1.9: без них изменение раскладки, шифрования,
+        // uTP и истории путей не считалось «значимым» и не доезжало до UI.
+        self.auto_update.hash(state);
+        self.content_layout.hash(state);
+        self.encryption.hash(state);
+        self.utp.hash(state);
+        self.save_path_history.hash(state);
+        self.save_path_history_length.hash(state);
+        self.remember_last_save_path.hash(state);
         self.associate_files.hash(state);
         self.start_minimized.hash(state);
         self.close_to_tray.hash(state);

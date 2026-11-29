@@ -483,9 +483,9 @@ npm run test:e2e
 
 Порядок важен: `npm run build` должен пройти до `cargo test`, иначе `tauri::generate_context!()` не найдёт `dist` и тесты приложения не соберутся. `npm run test:e2e` идёт последним и требует свежего `dist\` — иначе `vite preview` отдаст старый бандл (раздел 6).
 
-Ориентиры на 1.9.0, чтобы понимать, что «зелёный» вывод — норма, а не совпадение:
+Ориентиры на 1.9.3, чтобы понимать, что «зелёный» вывод — норма, а не совпадение:
 
-- `cargo test --workspace` → **486 passed, 0 failed, 7 ignored**: 248 тестов в библиотеке `torrent-core` (247 passed и 1 ignored — UPnP, см. 5.16), 66 интеграционных в 15 бинарях каталога `crates\torrent-core\tests` (10 + 2 + 3 + 3 + 2 + 2 + 1 + 4 + 5 + 4 + 8 + 3 + 10 + 4 + 5) и 179 в `torrenta`. Итого 493 тестовых функции (5 наборов `real_qa.rs` и `live_github` ходят в сеть и помечены `#[ignore]`);
+- `cargo test --workspace` → **490 passed, 0 failed, 7 ignored**: 250 тестов в библиотеке `torrent-core` (249 passed и 1 ignored — UPnP, см. 5.16), 66 интеграционных в 15 бинарях каталога `crates\torrent-core\tests` (10 + 2 + 3 + 3 + 2 + 2 + 1 + 4 + 5 + 4 + 8 + 3 + 10 + 4 + 5) и 181 в `torrenta`. Итого 497 тестовых функций (5 наборов `real_qa.rs` и `live_github` ходят в сеть и помечены `#[ignore]`);
 - `npm run check:contrast` → **68 из 68** (34 пары в каждой из двух тем);
 - `npx playwright test` → **22 passed, 0 skipped** примерно за 40 секунд (холодный прогон) и ~10 секунд при прогретом `vite preview`.
 

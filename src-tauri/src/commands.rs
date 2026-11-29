@@ -272,16 +272,11 @@ pub async fn add_torrent(
 
 /// Находит `info_hash` добавленного торрента по его идентификатору.
 ///
-/// Движок возвращает только `id`, а для файла с сессией нужен `info_hash`;
-/// пустая строка означает «движок ещё не показал торрент» — сессия такой
-/// источник не примет и сообщит об этом вызывающей стороне.
+/// Движок возвращает только `id`, а для файла с сессией нужен `info_hash`.
+/// Берём его у самого торрента, а не из `snapshot()`: снимок собирается
+/// асинхронно, и сразу после добавления хеш оказывался пустым.
 fn info_hash_of(manager: &TorrentManager, id: u64) -> String {
-    manager
-        .snapshot()
-        .into_iter()
-        .find(|torrent| torrent.id == id)
-        .map(|torrent| torrent.info_hash)
-        .unwrap_or_default()
+    manager.info_hash(id).unwrap_or_default()
 }
 
 /// Меняет набор скачиваемых файлов у добавленного торрента.
@@ -966,22 +961,30 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "в релизе нет установщика для Windows".to_string())?
         .clone();
     let destination = update::download_dir().join(&asset.name);
+    // Дайджест из GitHub API: если он есть, скачивание проверит SHA-256.
+    let expected_digest = asset.sha256_hex();
     let progress_app = app.clone();
-    update::download(&client, &asset.url, &destination, move |received, total| {
-        let percent = if total > 0 {
-            Some((received as f64 / total as f64) * 100.0)
-        } else {
-            None
-        };
-        let payload = update::UpdateProgressDto {
-            received,
-            total,
-            percent,
-        };
-        if let Err(err) = progress_app.emit(update::UPDATE_PROGRESS_EVENT, &payload) {
-            eprintln!("[torrenta] не удалось отправить прогресс обновления: {err}");
-        }
-    })
+    update::download(
+        &client,
+        &asset.url,
+        expected_digest.as_deref(),
+        &destination,
+        move |received, total| {
+            let percent = if total > 0 {
+                Some((received as f64 / total as f64) * 100.0)
+            } else {
+                None
+            };
+            let payload = update::UpdateProgressDto {
+                received,
+                total,
+                percent,
+            };
+            if let Err(err) = progress_app.emit(update::UPDATE_PROGRESS_EVENT, &payload) {
+                eprintln!("[torrenta] не удалось отправить прогресс обновления: {err}");
+            }
+        },
+    )
     .await?;
 
     let exe = std::env::current_exe()

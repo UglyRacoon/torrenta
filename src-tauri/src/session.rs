@@ -979,7 +979,7 @@ async fn apply_restore_action(
             };
             let id = engine
                 .manager
-                .add_file_with(data.clone(), opts)
+                .add_file_without_recheck(data.clone(), opts)
                 .await
                 .map_err(|err| format!("не удалось вернуть «{}» ({err})", entry.name.trim()))?;
 
@@ -1057,6 +1057,20 @@ async fn apply_restore_action(
             apply_entry_details(engine, id, &entry);
             let resume = entry.resume.clone().filter(resume_files_match);
             defer_resume(id, resume, entry.paused);
+            // Магнит нельзя оставлять на паузе: пока торрент стоит, задача
+            // метаданных спит в цикле `if paused { sleep; continue }`, значит
+            // метаданные не придут никогда, а `apply_deferred_resume` не
+            // вызовется — загрузка оставалась бы мёртвой до ручного
+            // «Возобновить». Возобновляем сразу, если пользователь не ставил
+            // паузу; карта применится уже после метаданных.
+            if !entry.paused {
+                if let Err(err) = engine.manager.resume(id) {
+                    eprintln!(
+                        "[torrenta] сессия: не удалось возобновить «{}»: {err}",
+                        entry.name.trim()
+                    );
+                }
+            }
             Ok(())
         }
     }

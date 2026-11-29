@@ -19,6 +19,7 @@
 //! включать, менять и выключать без перезапуска приложения. Задача спит между
 //! тиками и не мешает выходу из приложения.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -146,15 +147,16 @@ pub fn move_to_done(watch_dir: &Path, file: &Path) -> Result<PathBuf, String> {
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut log = LoudOnce::default();
+        let mut stuck: HashSet<PathBuf> = HashSet::new();
         loop {
             tokio::time::sleep(WATCH_INTERVAL).await;
-            scan(&app, &mut log).await;
+            scan(&app, &mut log, &mut stuck).await;
         }
     });
 }
 
 /// Один проход по папке наблюдения.
-async fn scan(app: &AppHandle, log: &mut LoudOnce) {
+async fn scan(app: &AppHandle, log: &mut LoudOnce, stuck: &mut HashSet<PathBuf>) {
     let Some(engine) = app.try_state::<AppEngine>() else {
         return;
     };
@@ -170,6 +172,10 @@ async fn scan(app: &AppHandle, log: &mut LoudOnce) {
         return;
     }
 
+    // Файлы, которые уже пытались убрать из папки и не смогли (занят, нет
+    // прав): повторять добавление каждый тик бессмысленно.
+    stuck.retain(|path| path.exists());
+
     let candidates = collect_candidates(&dir, SystemTime::now());
     if candidates.is_empty() {
         return;
@@ -177,6 +183,9 @@ async fn scan(app: &AppHandle, log: &mut LoudOnce) {
     let registry = app.try_state::<SessionRegistry>();
     // Порядок добавления совпадает с порядком переноса в `done`.
     for file in candidates {
+        if stuck.contains(&file) {
+            continue;
+        }
         let label = file
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -187,6 +196,7 @@ async fn scan(app: &AppHandle, log: &mut LoudOnce) {
             Ok(()) => {
                 log.forget();
                 if let Err(err) = move_to_done(&dir, &file) {
+                    stuck.insert(file.clone());
                     log.report(err);
                 }
             }
@@ -195,6 +205,7 @@ async fn scan(app: &AppHandle, log: &mut LoudOnce) {
                 // повторялась бы каждый тик. Причина остаётся в журнале.
                 log.report(format!("«{label}» не добавлен: {message}"));
                 if let Err(err) = move_to_done(&dir, &file) {
+                    stuck.insert(file.clone());
                     log.report(err);
                 }
             }

@@ -17,7 +17,7 @@ pub(crate) mod torrent;
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -527,7 +527,7 @@ pub enum FilePriority {
 ///   торрента имя раздачи, у однофайлового — имя файла без расширения;
 /// * [`ContentLayout::NoSubfolder`] — без корневой папки: файлы лежат прямо в
 ///   каталоге загрузки, внутренние подпапки раздачи сохраняются.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentLayout {
     /// Раскладка как в торренте (по умолчанию, как у qBittorrent).
@@ -570,6 +570,26 @@ fn file_stem(name: &str) -> String {
     match name.rfind('.') {
         Some(index) if index > 0 => name[..index].to_string(),
         _ => name.to_string(),
+    }
+}
+
+/// Убирает опустевшие каталоги, оставшиеся после удаления файлов торрента.
+///
+/// Идём от глубоких уровней к `save_dir`: родитель опустеет только после
+/// детей, а сама папка загрузки не удаляется никогда.
+fn prune_empty_parents(save_dir: &Path, removed: &[PathBuf]) {
+    for path in removed {
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir == save_dir || !dir.starts_with(save_dir) {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                // Не пусто (рядом лежат чужие файлы) — выше подниматься нет смысла.
+                break;
+            }
+            current = dir.parent();
+        }
     }
 }
 
@@ -622,7 +642,7 @@ fn safe_folder_name(name: &str) -> String {
 /// Повторяет настройку «Шифрование» из qBittorrent: `Disabled` — только
 /// открытые соединения, `Preferred` — сначала пробуем шифрование, при неудаче
 /// откатываемся на открытое, `Required` — только шифрованные соединения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionMode {
     /// Шифрование выключено.
@@ -1753,6 +1773,18 @@ impl TorrentHandle {
             .send(EngineEvent::StateChanged { id: self.id, state });
     }
 
+    /// Снимает состояние ошибки.
+    ///
+    /// Нужно ручному возобновлению: `plan_kind()` для `Error` возвращает
+    /// `Idle`, `activate()` не вызывается, и кнопка «Возобновить» на упавшем
+    /// торренте не делала ничего — помогало только «Пауза» + «Возобновить».
+    fn revive(&self) {
+        if *lk(&self.stats.state) != TorrentState::Error {
+            return;
+        }
+        *wr(&self.stats.error) = None;
+        self.set_state(TorrentState::Queued);
+    }
     /// Переводит торрент в состояние ошибки и уведомляет подписчиков.
     pub(crate) fn fail(&self, message: impl Into<String>) {
         let message = message.into();
@@ -2088,6 +2120,29 @@ impl TorrentManager {
 
     /// Добавляет торрент из содержимого `.torrent` с выбором файлов.
     pub async fn add_file_with(&self, data: Vec<u8>, opts: AddOptions) -> Result<u64, EngineError> {
+        self.add_file_with_mode(data, opts, true).await
+    }
+
+    /// Как [TorrentManager::add_file_with], но без автоматической проверки
+    /// уже лежащих на диске данных (D22).
+    ///
+    /// Нужно восстановлению сессии: оно само применяет карту кусков или
+    /// запускает проверку. С авто-проверкой обе ветки читали бы весь торрент
+    /// с диска дважды.
+    pub async fn add_file_without_recheck(
+        &self,
+        data: Vec<u8>,
+        opts: AddOptions,
+    ) -> Result<u64, EngineError> {
+        self.add_file_with_mode(data, opts, false).await
+    }
+
+    async fn add_file_with_mode(
+        &self,
+        data: Vec<u8>,
+        opts: AddOptions,
+        auto_recheck: bool,
+    ) -> Result<u64, EngineError> {
         self.ensure_background();
         let meta = Metainfo::parse(&data).map_err(|err| EngineError::Metainfo(err.to_string()))?;
         // Выбор проверяем до добавления: пустой или кривой список индексов
@@ -2120,7 +2175,7 @@ impl TorrentManager {
         // Лимит активных торрентов мог быть уже исчерпан — новый встанет в очередь.
         self.schedule();
         // D22: готовые данные на диске (наличие проверено до создания хранилища).
-        if existing {
+        if existing && auto_recheck {
             // Рантайм создаёт задача запуска — проверку ставим в очередь.
             tokio::spawn(Self::recheck_when_ready(self.inner.clone(), handle.clone()));
         }
@@ -2489,6 +2544,8 @@ impl TorrentManager {
     pub fn resume(&self, id: u64) -> Result<(), EngineError> {
         self.ensure_background();
         let handle = self.find(id).ok_or(EngineError::NotFound(id))?;
+        // Сначала снимаем ошибку: иначе планировщик считает торрент нерабочим.
+        handle.revive();
         handle.flags.set_user_paused(false);
         // Ручное возобновление обнуляет лимит раздачи: сид получает новый отрезок.
         handle.seed_meter.reset();
@@ -2514,6 +2571,7 @@ impl TorrentManager {
     pub fn resume_all(&self) {
         self.ensure_background();
         for handle in self.handles() {
+            handle.revive();
             handle.flags.set_user_paused(false);
             // Как и одиночное возобновление: лимит раздачи начинается заново.
             handle.seed_meter.reset();
@@ -2636,15 +2694,31 @@ impl TorrentManager {
             let storage = lk(&runtime.storage);
             let _ = storage.flush();
             if delete_files {
+                let mut removed = Vec::new();
                 for path in storage.paths() {
-                    let _ = std::fs::remove_file(&path);
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed.push(path);
+                    }
                 }
+                prune_empty_parents(&handle.save_dir, &removed);
             }
         } else if delete_files {
             if let Some(meta) = rd(&handle.meta).clone() {
-                for file in &meta.info.files {
-                    let _ = std::fs::remove_file(handle.save_dir.join(&file.path));
+                // Пути берём из раскладки и проверяем `join_safe`: «сырые»
+                // `file.path` из метаданных могли содержать `..` и вывести
+                // удаление за каталог загрузки.
+                let mut removed = Vec::new();
+                for relative in
+                    layout_paths(&meta.info.name, &meta.info.files, handle.content_layout)
+                {
+                    let Ok(path) = crate::storage::join_safe(&handle.save_dir, &relative) else {
+                        continue;
+                    };
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed.push(path);
+                    }
                 }
+                prune_empty_parents(&handle.save_dir, &removed);
             }
         }
         self.drop_handle(id);
@@ -2716,6 +2790,14 @@ impl TorrentManager {
 
     fn find(&self, id: u64) -> Option<Arc<TorrentHandle>> {
         self.handles().into_iter().find(|handle| handle.id == id)
+    }
+
+    /// info-hash торрента по идентификатору, если он известен движку.
+    ///
+    /// В отличие от `snapshot()`, отвечает сразу после `add_*`: снимок
+    /// собирается асинхронно, и сессия успевала записать в файл пустой хеш.
+    pub fn info_hash(&self, id: u64) -> Option<String> {
+        self.find(id).map(|handle| handle.info_hash.to_hex())
     }
 
     fn find_by_hash(&self, hash: InfoHash) -> Option<Arc<TorrentHandle>> {
@@ -3577,6 +3659,24 @@ mod tests {
         assert!(!diagnostics.sequential);
         // Менеджер только что создан — счётчик времени должен быть мал.
         assert!(diagnostics.uptime_secs < 60);
+    }
+
+    #[tokio::test]
+    async fn info_hash_is_available_right_after_add() {
+        let manager = TorrentManager::new(EngineConfig {
+            dht: false,
+            port_mapping: false,
+            ..EngineConfig::default()
+        });
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let id = manager
+            .add_magnet(&format!("magnet:?xt=urn:btih:{hash}"), None)
+            .await
+            .expect("magnet должен добавиться");
+        // Хеш раньше брали из `snapshot()`: снимок собирается асинхронно, и
+        // сразу после добавления сессия записывала в файл пустую строку.
+        assert_eq!(manager.info_hash(id).as_deref(), Some(hash));
+        assert_eq!(manager.info_hash(id + 1), None);
     }
 
     #[tokio::test]

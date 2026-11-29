@@ -115,6 +115,15 @@ impl AppStateDto {
             // Переход «лимит раздачи достигнут» виден в интерфейсе (значок на
             // карточке) и происходит один раз, поэтому это значимое изменение.
             torrent.seed_limit_reached.hash(&mut significant);
+            // Переключатели, доступные из карточки: последовательная загрузка,
+            // редактор трекеров, путь и раскладка. Без них на стоящем торренте
+            // (нулевые скорости) изменение не попадало в значимый отпечаток.
+            torrent.sequential.hash(&mut significant);
+            torrent.save_path.hash(&mut significant);
+            torrent.content_layout.hash(&mut significant);
+            for tracker in &torrent.trackers {
+                tracker.hash(&mut significant);
+            }
 
             for file in &torrent.files {
                 file.path.hash(&mut significant);
@@ -123,6 +132,7 @@ impl AppStateDto {
                 // Приоритет виден в интерфейсе и меняется командами 1.3, поэтому
                 // его изменение тоже должно отправлять событие состояния.
                 priority_code(file.priority).hash(&mut significant);
+                file.downloaded.hash(&mut significant);
             }
 
             torrent.downloaded_bytes.hash(&mut dynamic);

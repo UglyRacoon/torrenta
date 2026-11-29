@@ -180,7 +180,14 @@ export function mountApp(): void {
         onPickSource: async () => {
           try {
             const sources = await api().pickTorrentFiles();
-            return sources[0] ?? null;
+            const [first, ...rest] = sources;
+            // Мультивыбор: раньше возвращался только первый файл, остальные
+            // молча терялись. Лишние добавляем сразу (как при drag&drop), а
+            // первый отдаём в диалог — там видно каталог и раскладку.
+            if (rest.length > 0) {
+              await addDirectly(rest);
+            }
+            return first ?? null;
           } catch (reason) {
             fail(reason, "Не удалось открыть файл");
             return null;
@@ -203,6 +210,14 @@ export function mountApp(): void {
       }
       return;
     }
+    await addDirectly(sources);
+  }
+
+  /**
+   * Добавить источники без диалога. Тем же набором умолчаний, что и при
+   * drag&drop: каталог из настроек, раскладка Original.
+   */
+  async function addDirectly(sources: TorrentSource[]): Promise<void> {
     let added = 0;
     const problems: string[] = [];
     for (const source of sources) {
@@ -449,8 +464,19 @@ export function mountApp(): void {
       return;
     }
     modals.confirmRemove(torrent.name, async (deleteFiles) => {
-      await api().remove(id, deleteFiles);
-      toaster.push("success", "Торрент удалён", deleteFiles ? `${torrent.name} — вместе с файлами` : torrent.name);
+      try {
+        await api().remove(id, deleteFiles);
+        toaster.push(
+          "success",
+          "Торрент удалён",
+          deleteFiles ? `${torrent.name} — вместе с файлами` : torrent.name,
+        );
+      } catch (reason) {
+        // Отказ движка (занятый файл, нет прав, уже удалён) раньше уходил в
+        // необработанный rejection: модалка закрыта, тоста нет, причина
+        // неизвестна.
+        fail(reason, "Не удалось удалить торрент");
+      }
     });
   }
 
@@ -608,6 +634,9 @@ export function mountApp(): void {
   // Переходы состояний для уведомлений: первый payload — не событие.
   let previousStates = new Map<number, TorrentState>();
   let notifiedPayload: AppPayload | null = null;
+  // «Загрузка завершена» показываем один раз на торрент: после паузы и
+  // возобновления сид снова становится `Seeding`, уведомлять не о чем.
+  const announcedFinished = new Set<number>();
 
   function notifyTransitions(payload: AppPayload): void {
     if (notifiedPayload === payload) {
@@ -620,7 +649,12 @@ export function mountApp(): void {
       if (before === undefined || before === torrent.state) {
         continue;
       }
-      if (torrent.state === "completed") {
+      // Готовый торрент движок держит в `Seeding`, если данные раздаются, и
+      // только выключает раздачу — в `Completed`. Раньше ждали именно
+      // `completed`, поэтому уведомление не приходило почти никогда.
+      const finished = torrent.state === "completed" || torrent.state === "seeding";
+      if (finished && !announcedFinished.has(torrent.id)) {
+        announcedFinished.add(torrent.id);
         toaster.push("success", "Загрузка завершена", torrent.name);
       } else if (torrent.state === "error") {
         toaster.push("error", "Ошибка загрузки", torrent.error ?? torrent.name);

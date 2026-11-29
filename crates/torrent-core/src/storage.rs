@@ -281,7 +281,7 @@ impl Storage {
 
 /// Склеивает корень и относительный путь, отсекая попытки выйти за пределы
 /// каталога (`..`) — защита от вредоносных торрентов.
-fn join_safe(root: &Path, relative: &str) -> io::Result<PathBuf> {
+pub(crate) fn join_safe(root: &Path, relative: &str) -> io::Result<PathBuf> {
     let mut out = root.to_path_buf();
     for part in relative.split(['/', '\\']) {
         match part {

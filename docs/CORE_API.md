@@ -519,6 +519,7 @@ impl TorrentManager {
     pub async fn preview_magnet(&self, link: &str, timeout: Duration) -> Result<TorrentPreview, EngineError>;
     pub async fn add_file(&self, data: Vec<u8>, save_path: Option<PathBuf>) -> Result<u64, EngineError>;
     pub async fn add_file_with(&self, data: Vec<u8>, options: AddOptions) -> Result<u64, EngineError>;
+    pub async fn add_file_without_recheck(&self, data: Vec<u8>, options: AddOptions) -> Result<u64, EngineError>;   // 1.9.3: без авто-проверки готовых данных
     pub async fn add_magnet(&self, link: &str, save_path: Option<PathBuf>) -> Result<u64, EngineError>;
     pub async fn add_magnet_with(&self, link: &str, options: AddOptions) -> Result<u64, EngineError>;
     pub fn set_file_selection(&self, id: u64, files: Vec<usize>) -> Result<(), EngineError>;
@@ -535,6 +536,7 @@ impl TorrentManager {
     pub fn pause_all(&self);
     pub fn resume_all(&self);
     pub async fn remove(&self, id: u64, delete_files: bool) -> Result<(), EngineError>;
+    pub fn info_hash(&self, id: u64) -> Option<String>;   // 1.9.3: хеш известен сразу после добавления
     pub fn snapshot(&self) -> Vec<TorrentSnapshot>;
     pub fn totals(&self) -> GlobalTotals;
     pub async fn shutdown(&self);
@@ -625,6 +627,17 @@ Tauri без новых полей читаются без миграции.
 
 `TorrentSnapshot.content_layout` возвращает выбранную раскладку — по ней
 Tauri-слой восстанавливает торрент после перезапуска.
+
+**Авто-проверка готовых данных (1.9.3).** dd_file_with сам запускает проверку,
+если файлы на диске уже совпадают по размеру с торрентом: так пользователь не
+качает заново то, что у него лежит. При восстановлении сессии это лишнее —
+session.json уже хранит карту кусков, и проверка шла дважды. Для этого случая
+есть dd_file_without_recheck с теми же аргументами.
+
+**Хеш сразу после добавления (1.9.3).** info_hash(id) отвечает уже на этапе
+Queued, не дожидаясь snapshot(): у magnet-торрента это единственный способ
+узнать хеш до метаданных. Для неизвестного id возвращает None.
+
 
 **Выбор файлов.** `AddOptions.files` — индексы файлов в порядке `Metainfo`;
 `None` или пустой список означает «все файлы». Индексы вне диапазона и пустой

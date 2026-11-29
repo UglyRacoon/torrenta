@@ -9,15 +9,19 @@
 //! Что здесь есть и чего нет:
 //! * проверка идёт только к [`RELEASES_URL`] (api.github.com, репозиторий проекта);
 //! * установщик скачивается только с `github.com` (поле `browser_download_url`);
-//! * криптографической подписи нет: сборки не подписаны сертификатом, и
-//!   проверить целостность можно лишь косвенно (HTTPS + размер файла из API).
-//!   Это ограничение записано в документации, а не спрятано.
+//! * целостность сверяется по SHA-256 из поля `digest` в ответе GitHub API
+//!   (если GitHub его отдал) и по размеру файла;
+//! * криптографической подписи нет: сборки не подписаны сертификатом, поэтому
+//!   при `digest: null` остаются только HTTPS и размер. Это ограничение
+//!   записано в документации, а не спрятано.
 
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 /// Событие «появилось обновление» (payload — [`UpdateStateDto`]).
 pub const UPDATE_AVAILABLE_EVENT: &str = "engine://update-available";
@@ -31,7 +35,12 @@ pub const RELEASES_URL: &str = "https://api.github.com/repos/UglyRacoon/torrenta
 /// `User-Agent` обязателен для GitHub API.
 const USER_AGENT: &str = "Torrenta-Updater";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Максимальная пауза между порциями данных при скачивании установщика.
+///
+/// Именно пауза, а не всё время загрузки: установщик на 100 МБ при канале
+/// 1 Мбит/с качается около 13 минут, и прежний общий таймаут в 60 секунд
+/// гарантированно обрывал обновление на медленном соединении.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Сколько символов описания релиза отдаём интерфейсу.
 const NOTES_LIMIT: usize = 1200;
 
@@ -41,6 +50,26 @@ pub struct ReleaseAsset {
     pub name: String,
     pub size: u64,
     pub url: String,
+    /// `digest` из GitHub API (`sha256:...`), если GitHub его отдаёт.
+    ///
+    /// Поле появилось в API недавно и у старых файлов пустое, поэтому
+    /// отсутствие дайджеста — не ошибка, а повод проверить только размер.
+    pub digest: Option<String>,
+}
+
+impl ReleaseAsset {
+    /// Ожидаемая SHA-256 в нижнем регистре без префикса `sha256:`.
+    pub fn sha256_hex(&self) -> Option<String> {
+        let digest = self.digest.as_deref()?;
+        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+        let hex = hex.trim();
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(hex.to_ascii_lowercase())
+        } else {
+            // Другой алгоритм (например, `sha512:`) — молча не проверяем.
+            None
+        }
+    }
 }
 
 /// Разобранный релиз GitHub.
@@ -105,9 +134,12 @@ pub struct UpdateProgressDto {
 
 /// Строит HTTP-клиент для проверки и скачивания.
 pub fn client() -> Result<reqwest::Client, String> {
+    // Общего таймаута нет намеренно: им же ограничивалось чтение тела, а
+    // установщик качается минутами. Ограничиваем установку соединения и
+    // отдельные запросы (проверка релиза), а для тела — паузу между порциями.
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(CHECK_TIMEOUT)
+        .connect_timeout(CHECK_TIMEOUT)
         .build()
         .map_err(|err| format!("не удалось создать HTTP-клиент для обновлений: {err}"))
 }
@@ -198,6 +230,10 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0),
                 url: url.to_string(),
+                digest: item
+                    .get("digest")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
             });
         }
     }
@@ -218,6 +254,7 @@ pub async fn check(
     let response = client
         .get(RELEASES_URL)
         .header("Accept", "application/vnd.github+json")
+        .timeout(CHECK_TIMEOUT)
         .send()
         .await
         .map_err(|err| format!("не удалось проверить обновления: {err}"))?;
@@ -313,6 +350,7 @@ pub fn download_dir() -> PathBuf {
 pub async fn download<F>(
     client: &reqwest::Client,
     url: &str,
+    expected_sha256: Option<&str>,
     destination: &Path,
     mut on_progress: F,
 ) -> Result<(), String>
@@ -324,7 +362,6 @@ where
     }
     let response = client
         .get(url)
-        .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|err| format!("не удалось скачать установщик: {err}"))?;
@@ -339,12 +376,23 @@ where
         fs::create_dir_all(parent)
             .map_err(|err| format!("не удалось создать каталог обновления: {err}"))?;
     }
+    let mut hasher = Sha256::new();
     let mut file = fs::File::create(destination)
         .map_err(|err| format!("не удалось создать файл установщика: {err}"))?;
     let mut response = response;
     let mut received: u64 = 0;
     loop {
-        let chunk = match response.chunk().await {
+        // Пауза между порциями: медленный, но живой канал обновление не
+        // обрывает, а по-настоящему зависшее соединение отвалится за минуту.
+        let chunk = match tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, response.chunk()).await {
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(destination);
+                return Err("скачивание установщика зависло: нет данных дольше минуты".to_string());
+            }
+            Ok(chunk) => chunk,
+        };
+        let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(err) => {
                 drop(file);
@@ -355,6 +403,7 @@ where
         let Some(chunk) = chunk else {
             break;
         };
+        hasher.update(&chunk);
         if let Err(err) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(destination);
@@ -371,6 +420,19 @@ where
         return Err(format!(
             "установщик скачан не полностью: {received} из {total} байт"
         ));
+    }
+    // GitHub отдаёт digest не для всех файлов; если он есть — сверяем.
+    // Без подписи сертификатом это единственная проверка целостности,
+    // которую можно сделать своими силами.
+    if let Some(expected) = expected_sha256 {
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(destination);
+            return Err(format!(
+                "установщик повреждён: SHA-256 {actual}, ожидался {}",
+                expected.to_ascii_lowercase()
+            ));
+        }
     }
     Ok(())
 }
@@ -506,6 +568,59 @@ mod tests {
             release.windows_asset().map(|asset| asset.name.as_str()),
             Some("Torrenta_1.9.1_x64-setup.exe")
         );
+    }
+
+    #[test]
+    fn parse_release_reads_asset_digest() {
+        let digest = "ab".repeat(32);
+        let json = format!(
+            r#"{{
+                "tag_name": "v1.9.3",
+                "html_url": "https://github.com/UglyRacoon/torrenta/releases/tag/v1.9.3",
+                "assets": [
+                    {{
+                        "name": "Torrenta_1.9.3_x64-setup.exe",
+                        "size": 5000000,
+                        "browser_download_url": "https://github.com/UglyRacoon/torrenta/releases/download/v1.9.3/Torrenta_1.9.3_x64-setup.exe",
+                        "digest": "sha256:{digest}"
+                    }}
+                ]
+            }}"#
+        );
+        let release = parse_release(&json).expect("разбор без ошибок");
+        let asset = release.windows_asset().expect("установщик");
+        assert_eq!(asset.sha256_hex().as_deref(), Some(digest.as_str()));
+    }
+
+    #[test]
+    fn asset_digest_requires_sha256_and_hex() {
+        let asset = ReleaseAsset {
+            name: "Torrenta_x64-setup.exe".to_string(),
+            size: 1,
+            url: "https://github.com/UglyRacoon/torrenta/releases/download/v1/a.exe".to_string(),
+            digest: Some(format!("sha256:{}", "AB".repeat(32))),
+        };
+        assert_eq!(
+            asset.sha256_hex(),
+            Some("ab".repeat(32)),
+            "регистр приводится к нижнему"
+        );
+        // `sha512:` и мусор проверять нечем: считаем, что дайджеста нет.
+        let sha512 = ReleaseAsset {
+            digest: Some(format!("sha512:{}", "a".repeat(128))),
+            ..asset.clone()
+        };
+        assert_eq!(sha512.sha256_hex(), None);
+        let broken = ReleaseAsset {
+            digest: Some("sha256:1234".to_string()),
+            ..asset.clone()
+        };
+        assert_eq!(broken.sha256_hex(), None);
+        let missing = ReleaseAsset {
+            digest: None,
+            ..asset
+        };
+        assert_eq!(missing.sha256_hex(), None);
     }
 
     #[test]

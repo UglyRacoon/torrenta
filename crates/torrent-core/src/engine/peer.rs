@@ -114,8 +114,11 @@ pub(crate) async fn connect(runtime: Arc<Runtime>, addr: SocketAddr) {
         let info_hash = runtime.meta.info_hash;
         match mse::initiate(stream, &info_hash, mode.provide()).await {
             Ok(handshake) => {
-                if let Err(message) = run(runtime.clone(), addr, handshake.stream, None).await {
-                    let _ = message;
+                let result = run(runtime.clone(), addr, handshake.stream, None).await;
+                if result.is_err() {
+                    // Рукопожатие могло сорваться уже после TCP: слот обязан
+                    // вернуться в кондуктор (иначе он утекает навсегда).
+                    runtime.dial_finished(addr);
                 }
                 return;
             }
@@ -137,6 +140,7 @@ pub(crate) async fn connect(runtime: Arc<Runtime>, addr: SocketAddr) {
     };
     if let Err(message) = run(runtime.clone(), addr, stream, None).await {
         let _ = message;
+        runtime.dial_finished(addr);
     }
 }
 

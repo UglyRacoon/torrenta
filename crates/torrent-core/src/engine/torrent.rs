@@ -59,6 +59,16 @@ const MAX_TRACKER_LOOPS: usize = 64;
 /// запросов (а `Cancel` от пира мы игнорируем), и соединение деградирует
 /// до скорости одного блока за приём.
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Ожидаемая длина блока: 16 КиБ, у последнего блока куска — остаток до конца.
+///
+/// Протокол не разрешает присылать блок другой длины. Раньше короткий блок
+/// засчитывался как принятый: кусок «собирался» и не сходился по SHA-1, а
+/// виноватым оказывался честный пир (штраф, потом бан).
+fn expected_block_len(piece_len: usize, begin: u32) -> usize {
+    piece_len
+        .saturating_sub(begin as usize)
+        .min(BLOCK_SIZE as usize)
+}
 /// Сколько пиров одновременно держим разчокнутыми на отдачу.
 ///
 /// По BEP 3 обе стороны стартуют «зачокнутыми», и пока мы не пришлём
@@ -249,6 +259,13 @@ pub(crate) struct RuntimeState {
     /// сессии: именно из него `requeue_peers` восстанавливает очередь после паузы.
     pub(crate) known: HashSet<SocketAddr>,
     pub(crate) connecting: usize,
+    /// Адреса, для которых сейчас идёт исходящая попытка подключения.
+    ///
+    /// Без этого набора слот кондуктора утекал: `run()` мог вернуть ошибку
+    /// после успешного TCP-соединения (молчащий пир, чужой info-hash), и
+    /// `connecting` уже никто не уменьшал. Через несколько десятков таких
+    /// попыток торрент переставал подключаться вовсе.
+    pub(crate) dialing: HashSet<SocketAddr>,
     /// Куски, отложенные после неудачной проверки хэша: индекс -> срок паузы.
     pub(crate) cooldown: HashMap<u32, PieceCooldown>,
     /// Адреса на повторное подключение с паузой (1.9).
@@ -550,6 +567,7 @@ impl Runtime {
                 seen: HashSet::new(),
                 known: HashSet::new(),
                 connecting: 0,
+                dialing: HashSet::new(),
                 cooldown: HashMap::new(),
                 retry: HashMap::new(),
                 banned: HashMap::new(),
@@ -969,18 +987,40 @@ impl Runtime {
     pub(crate) fn take_candidate(&self) -> Option<SocketAddr> {
         let mut state = lk(&self.state);
         let addr = state.pending.pop_front()?;
+        state.dialing.insert(addr);
         state.connecting += 1;
         Some(addr)
     }
 
-    /// Снимает неудачное соединение со счётчика и возвращает адрес в оборот:
-    /// трекер вправе предложить его снова, если пир ещё жив.
-    pub(crate) fn candidate_failed(&self, addr: SocketAddr) {
+    /// Закрывает попытку подключения и освобождает слот кондуктора.
+    ///
+    /// Возвращает `true`, если попытка не дошла до регистрации пира: тогда
+    /// адрес возвращается в оборот с паузой (трекер вправе предложить его
+    /// снова, если пир ещё жив). Идемпотентна: повторный вызов для уже
+    /// зарегистрированного адреса ничего не делает.
+    pub(crate) fn dial_finished(&self, addr: SocketAddr) -> bool {
+        let released = {
+            let mut state = lk(&self.state);
+            if state.dialing.remove(&addr) {
+                state.connecting = state.connecting.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        };
+        if !released {
+            return false;
+        }
         let mut state = lk(&self.state);
-        state.connecting = state.connecting.saturating_sub(1);
         state.seen.remove(&addr);
         drop(state);
         self.schedule_retry(addr);
+        true
+    }
+
+    /// Снимает неудачное соединение со счётчика и возвращает адрес в оборот.
+    pub(crate) fn candidate_failed(&self, addr: SocketAddr) {
+        self.dial_finished(addr);
     }
 
     /// Возвращает в очередь подключения известные адреса, с которыми сейчас
@@ -1010,7 +1050,11 @@ impl Runtime {
     pub(crate) fn register(&self, addr: SocketAddr) -> Option<u64> {
         let max = self.max_peers();
         let mut state = lk(&self.state);
-        state.connecting = state.connecting.saturating_sub(1);
+        // Слот кондуктора занимал только исходящий диалог: для входящего
+        // соединения уменьшать счётчик нельзя.
+        if state.dialing.remove(&addr) {
+            state.connecting = state.connecting.saturating_sub(1);
+        }
         // Один адрес — одна сессия: иначе трекер/входящее соединение создают
         // дубль и два слота уходят впустую (D23).
         if state.peers.values().any(|peer| peer.addr == addr) {
@@ -1425,8 +1469,16 @@ impl Runtime {
             return Err("блок за пределами куска".to_string());
         }
         let offset = begin as usize;
-        if offset + data.len() > buffer.data.len() {
-            return Err("блок больше куска".to_string());
+        // Длину блока задаёт протокол: 16 КиБ, а у последнего блока куска —
+        // остаток до его конца. Короткий блок раньше принимался как полный,
+        // кусок «собирался» и заведомо не сходился по хешу, а виноватым
+        // оказывался честный пир (ему штраф, потом бан).
+        let expected = expected_block_len(buffer.data.len(), begin);
+        if data.len() != expected {
+            return Err(format!(
+                "блок {begin}: ожидалось {expected} байт, получено {}",
+                data.len()
+            ));
         }
         buffer.inflight.remove(&block);
         if buffer.received[block as usize] {
@@ -1473,8 +1525,13 @@ impl Runtime {
         let valid = digest.as_slice() == expected.as_bytes().as_slice();
         {
             let mut state = lk(&self.state);
-            for peer in state.peers.values_mut() {
+            // Владельцев куска запоминаем ДО очистки `owned_piece`: иначе в
+            // ветке «хэш не сошёлся» искать их уже негде, и бан вредного пира
+            // никогда не срабатывал (мёртвый код).
+            let mut owners: Vec<(u64, SocketAddr)> = Vec::new();
+            for (peer_id, peer) in state.peers.iter_mut() {
                 if peer.owned_piece == Some(index) {
+                    owners.push((*peer_id, peer.addr));
                     peer.owned_piece = None;
                     peer.inflight.clear();
                 }
@@ -1499,12 +1556,7 @@ impl Runtime {
                 // Вредный пир: второй испорченный кусок с того же адреса —
                 // бан на 10 минут и разрыв сессии. Паузы куска мало: пир
                 // портит его снова и снова.
-                let owner = state
-                    .peers
-                    .iter()
-                    .find(|(_, peer)| peer.owned_piece == Some(index))
-                    .map(|(id, peer)| (*id, peer.addr));
-                if let Some((peer_id, addr)) = owner {
+                for (peer_id, addr) in owners {
                     let strikes = state.bad_pieces.entry(addr).or_insert(0);
                     *strikes = strikes.saturating_add(1);
                     if *strikes >= 2 {
@@ -2017,7 +2069,12 @@ impl Runtime {
                     filled: 0,
                 });
             }
-            let piece = partial.as_mut().expect("кусок только что создан");
+            let Some(piece) = partial.as_mut() else {
+                // Ветка выше только что создала `PartialPiece`, так что сюда
+                // попасть нельзя; но паниковать в фоновой задаче нельзя —
+                // выходим тихо, следующий тик начнёт кусок заново.
+                return;
+            };
             let remaining_blocks = (piece.data.len() - piece.filled).div_ceil(block);
             let budget = self.seed_download_budget(remaining_blocks);
             if budget == 0 {
@@ -2350,6 +2407,9 @@ pub(crate) fn install(handle: &Arc<TorrentHandle>, meta: Metainfo) -> Result<(),
             | TorrentState::Checking
             | TorrentState::Paused
             | TorrentState::Completed
+            // Очередь решает планировщик: без этого новый торрент на миг
+            // становился «активным» в обход лимита, пока не вызван `schedule`.
+            | TorrentState::Queued
     ) {
         handle.set_state(TorrentState::Downloading);
     }
@@ -2488,6 +2548,19 @@ mod tests {
         assert_eq!(buffer.data.len(), 16 * 1024 + 100);
         let buffer = PieceBuffer::new(1, 16 * 1024);
         assert_eq!(buffer.total_blocks, 1);
+    }
+
+    #[test]
+    fn expected_block_len_uses_remainder_of_last_block() {
+        let piece_len = BLOCK_SIZE as usize * 2 + 1000;
+        assert_eq!(expected_block_len(piece_len, 0), BLOCK_SIZE as usize);
+        assert_eq!(
+            expected_block_len(piece_len, BLOCK_SIZE),
+            BLOCK_SIZE as usize
+        );
+        assert_eq!(expected_block_len(piece_len, BLOCK_SIZE * 2), 1000);
+        // Начало за концом куска: ожидать нечего, такой блок будет отвергнут.
+        assert_eq!(expected_block_len(piece_len, BLOCK_SIZE * 3), 0);
     }
 
     #[test]

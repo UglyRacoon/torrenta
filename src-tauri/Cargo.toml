@@ -27,6 +27,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Проверка обновлений и скачивание установщика с GitHub Releases.
 reqwest = { workspace = true }
+# Сверка SHA-256 скачанного установщика с полем `digest` из GitHub API.
+sha2 = "0.10"
 tokio = { workspace = true }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
