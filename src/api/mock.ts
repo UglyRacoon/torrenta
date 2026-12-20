@@ -5,6 +5,7 @@ import type {
   AppPayload,
   AssociationDto,
   ContentLayout,
+  AutoShutdownBlocker,
   AutoShutdownState,
   DiagnosticsDto,
   FilePriority,
@@ -915,7 +916,13 @@ export async function createMockApi(): Promise<EngineApi> {
   }
 
   function autoState(): AutoShutdownState {
-    return { enabled: settings.auto_shutdown, pending_seconds: autoPending };
+    const decision = autoDecision();
+    return {
+      enabled: settings.auto_shutdown,
+      pending_seconds: autoPending,
+      blockers: settings.auto_shutdown ? decision.blockers : [],
+      error: null,
+    };
   }
 
   function emitAuto(): void {
@@ -926,25 +933,40 @@ export async function createMockApi(): Promise<EngineApi> {
   }
 
   /**
-   * Условие выключения как в бэкенде (`auto_shutdown::should_shutdown`):
-   * есть хотя бы один завершённый/раздающий торрент и никто не мешает —
-   * ни очередь, ни метаданные, ни загрузка, ни пауза (пауза — осознанное
-   * действие пользователя, за его спиной ПК не выключаем; ошибка не мешает).
+   * Условие выключения как в бэкенде (`auto_shutdown::evaluate`):
+   * все начатые загрузки реально завершены (данные нужных файлов на диске).
+   * Завершённые раздачи на паузе/в очереди не мешают, незавершённые —
+   * блокируют в любом состоянии, включая ошибку.
    */
-  function downloadsFinished(): boolean {
+  function autoDecision(): { ready: boolean; blockers: AutoShutdownBlocker[] } {
+    const complete = (torrent: TorrentSnapshot): boolean =>
+      torrent.state === "completed" ||
+      torrent.state === "seeding" ||
+      (torrent.remaining_bytes === 0 && (torrent.wanted_bytes > 0 || torrent.total_bytes > 0));
     const finished = torrents.some(
-      (torrent) => torrent.state === "completed" || torrent.state === "seeding",
-    );
-    if (!finished) {
-      return false;
-    }
-    return torrents.every(
       (torrent) =>
-        torrent.state !== "queued" &&
-        torrent.state !== "metadata" &&
-        torrent.state !== "downloading" &&
-        torrent.state !== "paused",
+        torrent.state === "completed" ||
+        torrent.state === "seeding" ||
+        (complete(torrent) && torrent.wanted_bytes > 0),
     );
+    const blockers: AutoShutdownBlocker[] = [];
+    for (const torrent of torrents) {
+      if (complete(torrent)) {
+        continue;
+      }
+      let reason = "загрузка не завершена";
+      if (torrent.state === "checking") reason = "идёт проверка файлов";
+      else if (torrent.state === "metadata") reason = "ожидание метаданных";
+      else if (torrent.state === "queued") reason = "ожидает своей очереди";
+      else if (torrent.state === "downloading") {
+        reason = `загрузка ${Math.round(torrent.progress * 100)}%`;
+      } else if (torrent.state === "paused") reason = "загрузка на паузе";
+      else if (torrent.state === "error") {
+        reason = `ошибка: ${(torrent.error ?? "ошибка загрузки").slice(0, 120)}`;
+      }
+      blockers.push({ id: torrent.id, name: torrent.name, reason });
+    }
+    return { ready: settings.auto_shutdown && finished && blockers.length === 0, blockers };
   }
 
   function cancelPending(): void {
@@ -961,23 +983,18 @@ export async function createMockApi(): Promise<EngineApi> {
       return;
     }
     if (autoPending === null) {
-      if (!downloadsFinished()) {
+      if (!autoDecision().ready) {
+        emitAuto();
         return;
       }
       autoPending = 60;
       emitAuto();
       return;
     }
-    autoPending -= 1;
-    if (autoPending > 0) {
-      emitAuto();
-      return;
-    }
-    // Демо-режим не выключает машину: показываем 0 и снимаем отсчёт.
-    autoPending = null;
-    settings.auto_shutdown = false;
+    autoPending = Math.max(0, autoPending - 1);
+    // Демо-режим не выключает машину: оставляем 0:00 до отмены/выключения
+    // настройки, как реальный системный таймер до срабатывания.
     emitAuto();
-    emit();
   }
 
   function startAuto(): void {

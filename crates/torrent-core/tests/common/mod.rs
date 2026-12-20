@@ -121,6 +121,12 @@ impl Sample {
     /// bencode канонично, поэтому байты `info` совпадают с [`Sample::info_bytes`],
     /// а info-hash — с [`Sample::info_hash`].
     pub fn torrent_bytes(&self, announce: &str) -> Vec<u8> {
+        self.torrent_bytes_with_trackers(&[announce])
+    }
+
+    /// Байты `.torrent` с несколькими трекерами (`announce` + `announce-list`).
+    pub fn torrent_bytes_with_trackers(&self, trackers: &[&str]) -> Vec<u8> {
+        assert!(!trackers.is_empty(), "нужен хотя бы один трекер");
         let info = bencode::decode_all(&self.info_bytes)
             .expect("info-словарь тестового торрента должен разбираться bencode");
         assert_eq!(
@@ -129,7 +135,18 @@ impl Sample {
             "info-словарь должен кодироваться канонически, иначе info-hash не совпадёт"
         );
         let mut outer = BTreeMap::new();
-        outer.insert(b"announce".to_vec(), Value::string(announce));
+        outer.insert(b"announce".to_vec(), Value::string(trackers[0]));
+        if trackers.len() > 1 {
+            outer.insert(
+                b"announce-list".to_vec(),
+                Value::List(
+                    trackers
+                        .iter()
+                        .map(|url| Value::List(vec![Value::string(*url)]))
+                        .collect(),
+                ),
+            );
+        }
         outer.insert(b"info".to_vec(), info);
         let bytes = bencode::encode(&Value::Dict(outer));
         assert_eq!(

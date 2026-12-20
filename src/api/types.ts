@@ -93,7 +93,21 @@ export interface TorrentSnapshot {
   added_at: number;
   files: FileView[];
   trackers: string[];
+  /** Статус каждого трекера в том же порядке, что и `trackers`. */
+  tracker_status?: TrackerStatus[];
   peers: PeerView[];
+}
+
+/** Итог последней попытки объявиться на трекере. */
+export type TrackerHealthState = "unknown" | "ok" | "error";
+
+export interface TrackerStatus {
+  url: string;
+  state: TrackerHealthState;
+  /** Причина последней ошибки (DNS, нет IPv6, таймаут, HTTP-код). */
+  message: string | null;
+  peers: number;
+  consecutive_failures: number;
 }
 
 export interface GlobalTotals {
@@ -349,10 +363,19 @@ export interface AddResult {
   name: string;
 }
 
-/** Состояние автовыключения: включено ли и сколько секунд до выключения. */
+/** Незавершённая загрузка, которая мешает автовыключению. */
+export interface AutoShutdownBlocker {
+  id: number;
+  name: string;
+  reason: string;
+}
+
+/** Состояние автовыключения: включено ли, сколько секунд осталось и что мешает. */
 export interface AutoShutdownState {
   enabled: boolean;
   pending_seconds: number | null;
+  blockers?: AutoShutdownBlocker[];
+  error?: string | null;
 }
 
 export const NO_LIMIT = 0;

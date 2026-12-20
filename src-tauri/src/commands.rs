@@ -507,6 +507,9 @@ pub async fn set_settings(
         // Автовыключение выключили через общие настройки: снимаем таймер.
         state.cancel_auto_shutdown();
         emit_auto_shutdown_cancelled(&app);
+    } else if !previous.auto_shutdown && applied.auto_shutdown {
+        // Включили через общие настройки — это явное действие пользователя.
+        state.auto_shutdown_handle().request_arm();
     }
 
     if applied.associate_files && !previous.associate_files {

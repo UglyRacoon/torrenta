@@ -139,13 +139,41 @@ export function createStatusbar(mount: HTMLElement, handlers: StatusbarHandlers)
     );
   }
 
-  function paintCountdown(pending: number | null): void {
-    const visible = pending !== null && pending > 0;
-    countdown.hidden = !visible;
-    if (!visible) {
-      return;
+  function paintAutoShutdown(state: AutoShutdownState): void {
+    paintSwitch(state.enabled);
+    const pending = state.pending_seconds ?? null;
+    const blockers = state.blockers ?? [];
+    const error = state.error?.trim() ?? "";
+    let text = "";
+    let tooltip = "";
+    if (pending !== null) {
+      // 0:00 остаётся видимым до фактического выключения или отмены.
+      text = pending > 0 ? `Выключение через ${fmtCountdown(pending)}` : "Выключение компьютера…";
+    } else if (error) {
+      text = `Не удалось выключить: ${error}`;
+      tooltip = error;
+    } else if (state.enabled && blockers.length > 0) {
+      const first = blockers[0];
+      text =
+        blockers.length === 1
+          ? `Ожидание: ${first.name} — ${first.reason}`
+          : `Ожидание: ${first.name} — ${first.reason} · ещё ${blockers.length - 1}`;
+      tooltip = blockers.map((blocker) => `${blocker.name} — ${blocker.reason}`).join("\n");
     }
-    setText(countdownText, `Выключение через ${fmtCountdown(pending ?? 0)}`);
+    countdown.hidden = text === "";
+    if (text !== "") {
+      setText(countdownText, text);
+      setAttr(countdown, "title", tooltip);
+    }
+    if (state.enabled) {
+      setAttr(
+        autoSwitch,
+        "title",
+        blockers.length > 0
+          ? `Ожидает завершения: ${blockers.map((blocker) => `${blocker.name} (${blocker.reason})`).join("; ")}`
+          : "Компьютер выключится после завершения загрузок",
+      );
+    }
   }
 
   return {
@@ -187,8 +215,7 @@ export function createStatusbar(mount: HTMLElement, handlers: StatusbarHandlers)
       setText(version, `${payload.app.name} ${payload.app.version}`);
     },
     setAutoShutdown(state) {
-      paintSwitch(state.enabled);
-      paintCountdown(state.pending_seconds ?? null);
+      paintAutoShutdown(state);
     },
   };
 }

@@ -96,7 +96,11 @@ impl WebSeed {
             .no_proxy();
 
         if let Some(spec) = proxy.map(str::trim).filter(|spec| !spec.is_empty()) {
-            let proxy = reqwest::Proxy::all(spec)
+            // Нормализуем через общий ProxyConfig: socks5/socks5h и http/https
+            // должны одинаково работать у трекеров, web seeds и пиров.
+            let parsed = crate::proxy::ProxyConfig::parse(spec)
+                .map_err(|err| WebSeedError::Http(format!("некорректный прокси {spec}: {err}")))?;
+            let proxy = reqwest::Proxy::all(parsed.to_url())
                 .map_err(|err| WebSeedError::Http(format!("некорректный прокси {spec}: {err}")))?;
             builder = builder.proxy(proxy);
         }
@@ -535,6 +539,45 @@ mod tests {
         )
         .expect("пустой прокси допустим");
         assert_eq!(web_seed.url(), "http://example.com/data.bin");
+    }
+
+    #[tokio::test]
+    async fn socks5_proxy_does_not_fall_back_to_direct_connection() {
+        // Целевой «web seed» поднят и доступен напрямую, но настроен SOCKS5-
+        // прокси на закрытом порту. Запрос обязан пойти через прокси и упасть,
+        // а не молча миновать его (как было без фичи `socks` у reqwest).
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("целевой слушатель");
+        let target_addr = target.local_addr().expect("адрес цели");
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("временный слушатель");
+        let proxy_port = closed.local_addr().expect("адрес прокси").port();
+        drop(closed);
+
+        let url = format!("http://{target_addr}/files/data.bin");
+        let proxy = format!("socks5://127.0.0.1:{proxy_port}");
+        let seed = WebSeed::new(
+            &url,
+            Some(&proxy),
+            WebSeedConfig {
+                connect_timeout: Duration::from_millis(400),
+                read_timeout: Duration::from_millis(600),
+                max_parallel: 1,
+            },
+        )
+        .expect("валидный socks5-прокси должен приниматься");
+        let result = seed.fetch_range(0, 4).await;
+        assert!(
+            result.is_err(),
+            "при недоступном прокси запрос должен упасть"
+        );
+        let direct = tokio::time::timeout(Duration::from_millis(200), target.accept()).await;
+        assert!(
+            direct.is_err(),
+            "web seed не должен был подключиться к цели напрямую в обход прокси"
+        );
     }
 
     #[test]

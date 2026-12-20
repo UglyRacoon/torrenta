@@ -610,7 +610,7 @@ impl Runtime {
                 trackers.push(url);
             }
         }
-        *wr(&self.stats.trackers) = trackers;
+        self.stats.set_trackers(trackers);
         self.spawn_tracker_loops();
         let runtime = self.clone();
         tokio::spawn(async move { runtime.drive_loop().await });
@@ -715,6 +715,12 @@ impl Runtime {
         // Байт «на диске» — сумма проверенных кусков: это правда, а не сессия.
         self.stats.have_bytes.store(good_bytes, Ordering::Relaxed);
         let complete = self.is_complete();
+        if !complete {
+            // Торрент снова стал недокачанным (расширили выбор файлов или
+            // проверка нашла пропуски): после следующего завершения трекер
+            // должен снова получить event=completed.
+            self.completed_announced.store(false, Ordering::Relaxed);
+        }
         let seed = rd(&self.env.config).seed_after_complete;
         let mut next = match (complete, seed) {
             (true, true) => TorrentState::Seeding,
@@ -785,6 +791,12 @@ impl Runtime {
         self.stats.have_bytes.store(have_bytes, Ordering::Relaxed);
 
         let complete = self.is_complete();
+        if !complete {
+            // Торрент снова стал недокачанным (расширили выбор файлов или
+            // проверка нашла пропуски): после следующего завершения трекер
+            // должен снова получить event=completed.
+            self.completed_announced.store(false, Ordering::Relaxed);
+        }
         let seed = rd(&self.env.config).seed_after_complete;
         let mut next = match (complete, seed) {
             (true, true) => TorrentState::Seeding,
@@ -1630,6 +1642,9 @@ impl Runtime {
             .env
             .events
             .send(EngineEvent::Completed { id: self.id, name });
+        // Трекер должен узнать о завершении сразу, а не через interval (до
+        // 30 минут): будим цикл объявлений, чтобы он отправил event=completed.
+        self.wake_announcer();
     }
 
     // -- выбор файлов -------------------------------------------------------
@@ -1692,6 +1707,12 @@ impl Runtime {
             return;
         }
         let complete = self.is_complete();
+        if !complete {
+            // Торрент снова стал недокачанным (расширили выбор файлов или
+            // проверка нашла пропуски): после следующего завершения трекер
+            // должен снова получить event=completed.
+            self.completed_announced.store(false, Ordering::Relaxed);
+        }
         let seed = rd(&self.env.config).seed_after_complete;
         let next = match (complete, seed) {
             (true, true) => TorrentState::Seeding,
@@ -1873,6 +1894,8 @@ impl Runtime {
     /// подключены, объявление трекеру не критично — ошибку только запоминаем
     /// как текст последней неудачи и не мешаем загрузке.
     pub(crate) fn report_tracker_failure(&self, message: &str) {
+        // Проверяем не только байты на диске, но и текущие пиры: если обмен уже
+        // идёт, недоступность части трекеров не должна ронять торрент в Error.
         if self.stats.have_bytes.load(Ordering::Relaxed) > 0 {
             return;
         }
@@ -1885,6 +1908,7 @@ impl Runtime {
         }
         let text = format!("трекер недоступен: {message}");
         *wr(&self.stats.error) = Some(text.clone());
+        self.stats.tracker_error.store(true, Ordering::Relaxed);
         *lk(&self.stats.state) = TorrentState::Error;
         let _ = self.env.events.send(EngineEvent::StateChanged {
             id: self.id,
@@ -1896,9 +1920,41 @@ impl Runtime {
         });
     }
 
+    /// Учитывает сбой одного трекера и решает, пора ли показывать общую ошибку.
+    ///
+    /// Торрент становится `Error`, только если `все` его трекеры сейчас
+    /// недоступны (и это не единичный сетевой сбой, а серия/явный отказ).
+    /// Один недоступный IPv6-трекер при живых IPv4-трекерах — лишь статус в
+    /// списке трекеров, а не ошибка всего торрента.
+    pub(crate) fn note_tracker_failure(&self, url: &str, message: &str, refusal: bool) {
+        let url_message = format!("{url}: {message}");
+        let failures = self.stats.tracker_failed(url, &url_message);
+        let statuses = self.stats.tracker_statuses();
+        let all_failed = !statuses.is_empty()
+            && statuses
+                .iter()
+                .all(|status| status.state == crate::engine::TrackerHealthState::Error);
+        let threshold = refusal
+            || failures >= 2
+            || statuses
+                .iter()
+                .any(|status| status.consecutive_failures >= 2);
+        if all_failed && threshold {
+            let summary = if statuses.len() == 1 {
+                url_message
+            } else {
+                format!("все трекеры недоступны ({}): {url_message}", statuses.len())
+            };
+            self.report_tracker_failure(&summary);
+        }
+    }
+
     /// Снимает ошибку трекера, когда объявление снова прошло.
+    ///
+    /// Снимается только ошибка трекерного происхождения: ошибку диска или
+    /// метаданных успешный announce затирать не должен.
     pub(crate) fn clear_tracker_failure(&self) {
-        if rd(&self.stats.error).is_none() {
+        if !self.stats.tracker_error.swap(false, Ordering::Relaxed) {
             return;
         }
         *wr(&self.stats.error) = None;
@@ -1906,6 +1962,12 @@ impl Runtime {
             return;
         }
         let complete = self.is_complete();
+        if !complete {
+            // Торрент снова стал недокачанным (расширили выбор файлов или
+            // проверка нашла пропуски): после следующего завершения трекер
+            // должен снова получить event=completed.
+            self.completed_announced.store(false, Ordering::Relaxed);
+        }
         let seed = rd(&self.env.config).seed_after_complete;
         let next = match (complete, seed) {
             (true, true) => TorrentState::Seeding,
@@ -2205,7 +2267,9 @@ impl Runtime {
             num_want: Some(0),
             key: None,
         };
-        let http = self.env.http.get();
+        let Ok(http) = self.env.http.get() else {
+            return;
+        };
         let _ = tracker::announce(&http, url, &request, Duration::from_secs(5)).await;
     }
 
@@ -2244,6 +2308,12 @@ impl Runtime {
             // остаток именно того, что пользователь выбрал скачать.
             let left = self.wanted_left();
             let complete = self.is_complete();
+            if !complete {
+                // Торрент снова стал недокачанным (расширили выбор файлов или
+                // проверка нашла пропуски): после следующего завершения трекер
+                // должен снова получить event=completed.
+                self.completed_announced.store(false, Ordering::Relaxed);
+            }
             // Флаг завершения ставим только после успешного announce (D21):
             // иначе первая же сетевая ошибка «съедала» event=completed навсегда.
             let completed_now = complete && !self.completed_announced.load(Ordering::Relaxed);
@@ -2265,14 +2335,18 @@ impl Runtime {
                 num_want: Some(ANNOUNCE_NUM_WANT),
                 key: None,
             };
-            let http = self.env.http.get();
-            match tracker::announce(&http, &url, &request, Duration::from_secs(25)).await {
+            let result = match self.env.http.get() {
+                Ok(http) => tracker::announce(&http, &url, &request, Duration::from_secs(25)).await,
+                Err(err) => Err(tracker::TrackerError::Network(err)),
+            };
+            match result {
                 Ok(response) => {
                     first = false;
                     failures = 0;
                     if completed_now {
                         self.completed_announced.store(true, Ordering::Relaxed);
                     }
+                    self.stats.tracker_succeeded(&url, response.peers.len());
                     self.clear_tracker_failure();
                     self.add_candidates(response.peers);
                     // Размер роя по данным трекера: собственный счётчик пиров
@@ -2300,9 +2374,7 @@ impl Runtime {
                     // Явный отказ трекера (`failure reason`) — сразу сообщаем
                     // пользователю; сетевые сбои требуют пары попыток подряд.
                     let refusal = matches!(err, tracker::TrackerError::Failure(_));
-                    if refusal || failures >= 2 {
-                        self.report_tracker_failure(&err.to_string());
-                    }
+                    self.note_tracker_failure(&url, &err.to_string(), refusal);
                     let wait = (30u64 * failures as u64).min(300);
                     // Побудка (завершение, смена выбора) сокращает и эту паузу:
                     // `event=completed` не должен ждать конца серии ошибок.
@@ -2465,15 +2537,24 @@ async fn metadata_task(handle: Arc<TorrentHandle>) {
                     num_want: Some(ANNOUNCE_NUM_WANT),
                     key: None,
                 };
-                let http = handle.env.http.get();
-                if let Ok(response) =
-                    tracker::announce(&http, url, &request, Duration::from_secs(20)).await
-                {
-                    for peer in response.peers {
-                        let addr = SocketAddr::new(peer.ip, peer.port);
-                        if peer.port != 0 && !candidates.contains(&addr) {
-                            candidates.push(addr);
+                let result = match handle.env.http.get() {
+                    Ok(http) => {
+                        tracker::announce(&http, url, &request, Duration::from_secs(20)).await
+                    }
+                    Err(err) => Err(tracker::TrackerError::Network(err)),
+                };
+                match result {
+                    Ok(response) => {
+                        handle.stats.tracker_succeeded(url, response.peers.len());
+                        for peer in response.peers {
+                            let addr = SocketAddr::new(peer.ip, peer.port);
+                            if peer.port != 0 && !candidates.contains(&addr) {
+                                candidates.push(addr);
+                            }
                         }
+                    }
+                    Err(err) => {
+                        handle.stats.tracker_failed(url, &format!("{url}: {err}"));
                     }
                 }
             }

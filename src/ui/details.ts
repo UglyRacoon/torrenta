@@ -1,5 +1,5 @@
 import type { AppState } from "../state/store";
-import type { FilePriority, FileView, TorrentSnapshot, TorrentState } from "../api/types";
+import type { FilePriority, FileView, TorrentSnapshot, TorrentState, TrackerStatus } from "../api/types";
 import {
   basename,
   fmtBytes,
@@ -582,7 +582,7 @@ export function createDetails(mount: HTMLElement, options: DetailsOptions): Deta
     string,
     { el: HTMLElement; addr: HTMLElement; meta: HTMLElement; progress: HTMLElement; down: HTMLElement; up: HTMLElement }
   >();
-  const trackerRows = new Map<string, { el: HTMLElement; url: HTMLElement }>();
+  const trackerRows = new Map<string, { el: HTMLElement; url: HTMLElement; status: HTMLElement }>();
 
   function clearKeyed(): void {
     for (const row of fileRows.values()) {
@@ -729,16 +729,18 @@ export function createDetails(mount: HTMLElement, options: DetailsOptions): Deta
   selectAllButton.addEventListener("click", () => applyPriority("normal"));
   selectNoneButton.addEventListener("click", () => applyPriority("skip"));
 
-  function renderTrackers(trackers: string[]): void {
+  function renderTrackers(trackers: string[], statuses: TrackerStatus[]): void {
     currentTrackers = trackers;
+    const byUrl = new Map(statuses.map((status) => [status.url, status]));
     const seen = new Set<string>();
     let previous: HTMLElement | null = null;
     for (const url of trackers) {
       seen.add(url);
       let row = trackerRows.get(url);
       if (!row) {
+        const statusEl = h("span", { class: "tracker-row__state", text: "—" });
         const urlEl = h("span", { class: "tracker-row__url" });
-        const el = h("div", { class: "tracker-row", attrs: { role: "listitem" } }, urlEl);
+        const el = h("div", { class: "tracker-row", attrs: { role: "listitem" } }, statusEl, urlEl);
         if (/^https?:/i.test(url)) {
           const open = h("button", {
             class: "icon-btn icon-btn--sm",
@@ -748,11 +750,29 @@ export function createDetails(mount: HTMLElement, options: DetailsOptions): Deta
           open.addEventListener("click", () => options.onOpenExternal(url));
           el.append(open);
         }
-        row = { el, url: urlEl };
+        row = { el, url: urlEl, status: statusEl };
         trackerRows.set(url, row);
       }
+      const status = byUrl.get(url);
+      const state = status?.state ?? "unknown";
+      row.el.classList.toggle("is-ok", state === "ok");
+      row.el.classList.toggle("is-error", state === "error");
+      let statusText = "—";
+      let statusTitle = "Трекер ещё не опрашивался";
+      if (state === "ok") {
+        statusText = "OK";
+        statusTitle = status?.peers ? `Трекер ответил, пиров: ${status.peers}` : "Трекер ответил";
+      } else if (state === "error") {
+        statusText = "Сбой";
+        const reason = status?.message?.trim() || "неизвестная ошибка";
+        statusTitle = status?.consecutive_failures && status.consecutive_failures > 1
+          ? `${reason} (неудач подряд: ${status.consecutive_failures})`
+          : reason;
+      }
+      setText(row.status, statusText);
+      setAttr(row.status, "title", statusTitle);
       setText(row.url, url);
-      setAttr(row.url, "title", url);
+      setAttr(row.url, "title", state === "error" ? `${url}\n${statusTitle}` : url);
       const reference: Node | null = previous ? previous.nextSibling : trackersList.firstChild;
       if (reference !== row.el) {
         trackersList.insertBefore(row.el, reference);
@@ -1071,7 +1091,7 @@ export function createDetails(mount: HTMLElement, options: DetailsOptions): Deta
     );
 
     renderFiles(torrent.files);
-    renderTrackers(torrent.trackers);
+    renderTrackers(torrent.trackers, torrent.tracker_status ?? []);
     renderPeers(torrent);
     renderPieces(torrent);
 

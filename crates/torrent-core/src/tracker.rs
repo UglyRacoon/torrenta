@@ -176,12 +176,12 @@ pub async fn http_announce(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|err| TrackerError::Network(format!("GET {url}: {err}")))?;
+        .map_err(|err| TrackerError::Network(format!("GET {url}: {}", error_chain(&err))))?;
     let status = response.status();
     let body = response
         .bytes()
         .await
-        .map_err(|err| TrackerError::Network(format!("GET {url}: {err}")))?;
+        .map_err(|err| TrackerError::Network(format!("GET {url}: {}", error_chain(&err))))?;
 
     match parse_response(&body) {
         Ok(parsed) => Ok(parsed),
@@ -195,6 +195,25 @@ pub async fn http_announce(
             }
         }
     }
+}
+
+/// Разворачивает цепочку источников ошибки `reqwest`/`hyper`.
+///
+/// `Display` у `reqwest::Error` верхнего уровня обычно пишет только «error
+/// sending request for url (...)» и скрывает настоящую причину (DNS, отказ
+/// соединения, TLS, таймаут). Для диагностики в интерфейсе нужна вся цепочка.
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let part = cause.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 /// UDP announce (BEP 15): connect + announce с таймаутом и повтором.
@@ -216,13 +235,32 @@ pub async fn udp_announce(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| TrackerError::Unsupported(format!("{base}: нет порта")))?;
-    let mut resolved = tokio::net::lookup_host((host, port))
+    let resolved = tokio::net::lookup_host((host, port))
         .await
         .map_err(|err| TrackerError::Network(format!("{base}: {err}")))?;
-    let addr: SocketAddr = resolved
-        .next()
-        .ok_or_else(|| TrackerError::Network(format!("{base}: адрес не разрешён")))?;
+    let addrs: Vec<SocketAddr> = resolved.take(8).collect();
+    if addrs.is_empty() {
+        return Err(TrackerError::Network(format!("{base}: адрес не разрешён")));
+    }
+    // Имя может резолвиться и в IPv6, и в IPv4: недоступность первого адреса
+    // (нет IPv6-маршрута, закрытый порт) не должна отменять остальные.
+    let mut last_error = None;
+    for addr in addrs {
+        match udp_announce_addr(base, addr, req, timeout).await {
+            Ok(response) => return Ok(response),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| TrackerError::Network(format!("{base}: нет адресов"))))
+}
 
+/// UDP announce на один уже разрешённый адрес.
+async fn udp_announce_addr(
+    base: &str,
+    addr: SocketAddr,
+    req: &AnnounceRequest,
+    timeout: Duration,
+) -> Result<AnnounceResponse, TrackerError> {
     let bind: SocketAddr = if addr.is_ipv4() {
         SocketAddr::from(([0u8, 0, 0, 0], 0))
     } else {

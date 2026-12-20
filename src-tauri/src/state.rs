@@ -337,9 +337,17 @@ impl AppEngine {
 
     /// Текущее состояние автовыключения для фронтенда.
     pub fn auto_shutdown_dto(&self) -> AutoShutdownDto {
+        let enabled = self.settings().auto_shutdown;
+        let decision = auto_shutdown::evaluate(enabled, &self.manager.snapshot());
         AutoShutdownDto {
-            enabled: self.settings().auto_shutdown,
+            enabled,
             pending_seconds: self.auto_shutdown.pending_seconds(),
+            blockers: if enabled {
+                decision.blockers
+            } else {
+                Vec::new()
+            },
+            error: self.auto_shutdown.error(),
         }
     }
 
@@ -352,9 +360,17 @@ impl AppEngine {
         if next.auto_shutdown != enabled {
             next.auto_shutdown = enabled;
             let applied = self.apply_settings(next)?;
-            if !applied.auto_shutdown {
+            if applied.auto_shutdown {
+                // Явное включение пользователем разрешает взвод даже если все
+                // загрузки уже завершены; при старте из settings.json такого
+                // разрешения нет.
+                self.auto_shutdown.request_arm();
+            } else {
                 self.cancel_auto_shutdown();
             }
+        } else if enabled {
+            // Повторное включение уже включённой настройки — явное действие.
+            self.auto_shutdown.request_arm();
         }
         Ok(self.auto_shutdown_dto())
     }
@@ -364,10 +380,12 @@ impl AppEngine {
     /// Возвращает `true`, если отменять было что: по этому признаку команда
     /// решает, отправлять ли событие `engine://auto-shutdown`.
     pub fn cancel_auto_shutdown(&self) -> bool {
+        self.auto_shutdown.clear_permission();
         let was_active = self.auto_shutdown.reset();
         if was_active {
             if let Err(err) = auto_shutdown::cancel_system_shutdown() {
                 eprintln!("[torrenta] не удалось отменить выключение компьютера: {err}");
+                self.auto_shutdown.set_error(err);
             }
         }
         was_active
@@ -376,10 +394,28 @@ impl AppEngine {
     /// Взводит системный таймер и начинает обратный отсчёт.
     ///
     /// При ошибке запуска `shutdown.exe` отсчёт не начинается, чтобы интерфейс
-    /// не показывал таймер, за которым ничего не стоит.
+    /// не показывал таймер, за которым ничего не стоит; ошибка сохраняется для
+    /// показа и повторной попытки.
     pub fn arm_auto_shutdown(&self) -> Result<u32, String> {
-        auto_shutdown::schedule_system_shutdown()?;
+        if let Err(err) = auto_shutdown::schedule_system_shutdown() {
+            self.auto_shutdown.set_error(err.clone());
+            return Err(err);
+        }
         Ok(self.auto_shutdown.begin())
+    }
+
+    /// Сообщает автовыключению, что сессия уже восстановлена.
+    ///
+    /// До этого момента наблюдатель не взводит таймер: иначе при включённой
+    /// настройке и частично восстановленном списке он мог бы сработать раньше
+    /// времени или, наоборот, отменить уже ненужный таймер.
+    pub fn mark_restore_complete(&self) {
+        self.auto_shutdown.mark_restore_complete();
+    }
+
+    /// Завершено ли восстановление сессии (нужно и сохранению сессии).
+    pub fn restore_complete(&self) -> bool {
+        self.auto_shutdown.restore_complete()
     }
 
     /// Владеющая ссылка на состояние отсчёта — для фоновой задачи.
@@ -468,6 +504,7 @@ mod tests {
             added_at: 1_700_000_000,
             files: Vec::new(),
             trackers: Vec::new(),
+            tracker_status: Vec::new(),
             peers: Vec::new(),
             // P3: у нового торрента порядок скачивания обычный.
             sequential: false,

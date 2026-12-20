@@ -436,6 +436,13 @@ fn take_deferred_resume(id: u64) -> Option<DeferredResume> {
 /// Вызывается из обвязки при смене состояния: до метаданных ни карту применить,
 /// ни хэши проверить нельзя — кусков ещё не существует.
 pub fn apply_deferred_resume(engine: &AppEngine, id: u64) {
+    // Событие StateChanged приходит несколько раз: сначала `Metadata` (задача
+    // получения метаданных только запущена), затем `Downloading` уже после
+    // установки рантайма. Забирать карту на первом событии нельзя — применить
+    // её ещё некуда, и она терялась навсегда. Ждём готовности рантайма.
+    if !engine.manager.runtime_ready(id) {
+        return;
+    }
     let Some(deferred) = take_deferred_resume(id) else {
         return;
     };
@@ -1155,8 +1162,41 @@ fn apply_entry_details(engine: &AppEngine, id: u64, entry: &SessionEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::SettingsDto;
     use torrent_core::engine::PeerView;
-    use torrent_core::FileView;
+    use torrent_core::{EngineConfig, FileView};
+
+    #[test]
+    fn deferred_magnet_resume_waits_until_runtime_is_ready() {
+        let dir = test_dir("deferred-wait");
+        let manager = TorrentManager::new(EngineConfig {
+            download_dir: dir.clone(),
+            listen_port: 0,
+            dht: false,
+            ..EngineConfig::default()
+        });
+        let engine = AppEngine::new(
+            manager,
+            SettingsDto::default(),
+            dir.clone(),
+            dir.clone(),
+            false,
+        );
+        let id = 987_654u64;
+        defer_resume(id, None, false);
+        // Событие StateChanged(Metadata) приходит до установки рантайма:
+        // карта не должна забираться и теряться.
+        apply_deferred_resume(&engine, id);
+        assert!(
+            deferred_resumes()
+                .lock()
+                .map(|map| map.contains_key(&id))
+                .unwrap_or(false),
+            "отложенная карта должна дождаться готовности рантайма"
+        );
+        take_deferred_resume(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Временный каталог с уникальным именем (без внешних зависимостей).
     fn test_dir(tag: &str) -> PathBuf {
@@ -1217,6 +1257,7 @@ mod tests {
             added_at: 0,
             files: vec![file],
             trackers: Vec::new(),
+            tracker_status: Vec::new(),
             peers: Vec::new(),
         }
     }
@@ -1420,6 +1461,7 @@ mod tests {
                 file_view("b.bin", true, FilePriority::Normal),
             ],
             trackers: Vec::new(),
+            tracker_status: Vec::new(),
             peers: Vec::<PeerView>::new(),
             // P3: порядок скачивания к тесту сессии отношения не имеет.
             sequential: false,

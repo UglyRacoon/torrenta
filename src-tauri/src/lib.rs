@@ -47,7 +47,9 @@ use tauri::{AppHandle, Emitter as _, Manager as _, Theme as NativeTheme};
 use tauri_plugin_notification::NotificationExt as _;
 use torrent_core::{EngineEvent, TorrentManager};
 
-use crate::auto_shutdown::{AutoShutdownEvent, AUTO_SHUTDOWN_EVENT, COUNTDOWN_INTERVAL};
+use crate::auto_shutdown::{
+    AutoShutdownEvent, ARM_RETRY_INTERVAL, AUTO_SHUTDOWN_EVENT, COUNTDOWN_INTERVAL,
+};
 use crate::session::SessionRegistry;
 use crate::state::{
     AppEngine, AppStateDto, ENGINE_EVENT, SIGNIFICANT_MIN_INTERVAL, STATE_EVENT, TICK_INTERVAL,
@@ -547,14 +549,20 @@ fn spawn_session_restore(app: AppHandle) {
             return;
         };
         if !engine.settings().restore_session {
+            engine.mark_restore_complete();
             return;
         }
         let Some(registry) = app.try_state::<SessionRegistry>() else {
             eprintln!("[torrenta] сессия не восстановлена: реестр сессии не найден");
+            engine.mark_restore_complete();
             return;
         };
 
         let report = session::restore_from_session(engine.inner(), registry.inner()).await;
+        // Только теперь наблюдатель автовыключения и сохранение сессии видят
+        // полный список торрентов; до этого момента запись могла бы затереть
+        // ещё не восстановленные записи усечённым набором.
+        engine.mark_restore_complete();
         if report.restored > 0 || report.skipped > 0 {
             eprintln!(
                 "[torrenta] сессия: восстановлено {}, пропущено {}",
@@ -613,6 +621,12 @@ fn save_session_blocking(app: &AppHandle, force: bool) {
         // Сбрасываем хеш: после включения настройки сессия сохранится сразу,
         // даже если она не менялась.
         SESSION_LAST_HASH.store(SESSION_HASH_UNKNOWN, Ordering::Relaxed);
+        return;
+    }
+    // Пока сессия восстанавливается, снимок движка неполный: запись затёрла
+    // бы `session.json` только уже добавленными торрентами и потеряла бы
+    // остальные при аварийном выходе. Ждём окончания восстановления.
+    if !engine.restore_complete() {
         return;
     }
     let Some(registry) = app.try_state::<SessionRegistry>() else {
@@ -759,80 +773,128 @@ fn spawn_auto_shutdown_watcher(app: AppHandle) {
         let mut ticker = tokio::time::interval(COUNTDOWN_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_error: Option<String> = None;
-        let mut arm_failed = false;
+        // Разрешение на взвод уже получено, но команда пока не сработала
+        // (например, ждём повторной попытки после ошибки `shutdown.exe`).
+        let mut want_arm = false;
+        let mut retry_at: Option<Instant> = None;
 
         loop {
-            tokio::select! {
-                event = receiver.recv() => match event {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                },
-                _ = ticker.tick() => {}
-            }
+            // События движка только пересчитывают условие; уменьшать отсчёт
+            // можно строго по таймеру раз в секунду, иначе шторм событий
+            // «съедает» минуту за пару секунд.
+            let tick_due = tokio::select! {
+                event = receiver.recv() => {
+                    match event {
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    false
+                }
+                _ = ticker.tick() => true,
+            };
 
-            // Состояние читается заново каждый шаг: подписка могла отстать.
-            // Состояние читается в отдельном блоке: `arm_auto_shutdown` требует
-            // `State`, а дальше по коду он уже не нужен.
-            let (ready, scheduled, armed) = {
+            let (enabled, decision, restore_done, scheduled) = {
                 let Some(engine) = app.try_state::<AppEngine>() else {
                     break;
                 };
                 let enabled = engine.settings().auto_shutdown;
-                let torrents = engine.manager.snapshot();
-                let ready = auto_shutdown::should_shutdown(enabled, &torrents);
+                let decision = auto_shutdown::evaluate(enabled, &engine.manager.snapshot());
+                let restore_done = shared.restore_complete();
                 let scheduled = shared.is_scheduled();
-                // Взвод таймера и старт отсчёта живут в `AppEngine`: так наблюдатель
-                // и команды не могут разойтись в поведении.
-                let armed = if ready && !scheduled && !arm_failed {
-                    Some(engine.arm_auto_shutdown())
-                } else {
-                    None
-                };
-                (ready, scheduled, armed)
+                (enabled, decision, restore_done, scheduled)
             };
 
-            if !ready {
-                arm_failed = false;
-                if shared.reset() {
-                    if let Err(err) = auto_shutdown::cancel_system_shutdown() {
-                        log_auto_shutdown_error(
-                            &mut last_error,
-                            format!("не удалось отменить выключение: {err}"),
-                        );
-                    }
-                    emit_auto_shutdown(&app, &mut last_error, None);
+            if !enabled {
+                want_arm = false;
+                retry_at = None;
+                let was_active = shared.reset();
+                if was_active {
+                    cancel_shutdown_command(&shared, &mut last_error);
+                }
+                if was_active || tick_due {
+                    emit_auto_shutdown(&app, &mut last_error, None, Vec::new());
                 }
                 continue;
             }
 
-            if let Some(armed) = armed {
-                match armed {
-                    Ok(remaining) => emit_auto_shutdown(&app, &mut last_error, Some(remaining)),
-                    Err(err) => {
-                        // Повторные попытки бессмысленны, пока условие не
-                        // изменится: иначе `shutdown.exe` дёргался бы каждую секунду.
-                        arm_failed = true;
-                        log_auto_shutdown_error(
-                            &mut last_error,
-                            format!("не удалось запланировать выключение: {err}"),
-                        );
-                    }
+            // До конца восстановления сессии список торрентов неполный:
+            // не взводим и не отменяем таймер, только показываем ожидание.
+            if !restore_done {
+                if tick_due {
+                    emit_auto_shutdown(&app, &mut last_error, None, decision.blockers);
+                }
+                continue;
+            }
+
+            if !decision.ready {
+                want_arm = false;
+                retry_at = None;
+                // Запоминаем, что после восстановления была незавершённая
+                // загрузка: когда она завершится, таймер взведётся.
+                shared.note_unfinished();
+                let was_active = shared.reset();
+                if was_active {
+                    cancel_shutdown_command(&shared, &mut last_error);
+                }
+                if was_active || tick_due {
+                    emit_auto_shutdown(&app, &mut last_error, None, decision.blockers);
                 }
                 continue;
             }
 
             if !scheduled {
-                // Таймер не взведён, но и взводить нечего (прошлая попытка
-                // упала) — ждём, пока условие не изменится.
+                // Разрешение выдаётся один раз: явным включением пользователя
+                // или завершением загрузки, которая была незавершена после
+                // восстановления сессии. При старте со всеми готовыми
+                // торрентами таймер сам не взводится.
+                if shared.take_permission() {
+                    want_arm = true;
+                }
+                let retry_due = retry_at.map_or(true, |at| Instant::now() >= at);
+                if want_arm && retry_due {
+                    let Some(engine) = app.try_state::<AppEngine>() else {
+                        break;
+                    };
+                    match engine.arm_auto_shutdown() {
+                        Ok(remaining) => {
+                            want_arm = false;
+                            retry_at = None;
+                            emit_auto_shutdown(&app, &mut last_error, Some(remaining), Vec::new());
+                        }
+                        Err(err) => {
+                            retry_at = Some(Instant::now() + ARM_RETRY_INTERVAL);
+                            log_auto_shutdown_error(
+                                &mut last_error,
+                                format!("не удалось запланировать выключение: {err}"),
+                            );
+                            emit_auto_shutdown(&app, &mut last_error, None, Vec::new());
+                        }
+                    }
+                } else if tick_due {
+                    emit_auto_shutdown(&app, &mut last_error, None, Vec::new());
+                }
                 continue;
             }
 
-            // Отсчёт уже взведён: раз в секунду сообщаем остаток (до нуля).
-            if let Some(remaining) = shared.tick() {
-                emit_auto_shutdown(&app, &mut last_error, Some(remaining));
+            // Таймер взведён: отсчёт идёт строго по секундному тику.
+            if tick_due {
+                if let Some(remaining) = shared.tick() {
+                    emit_auto_shutdown(&app, &mut last_error, Some(remaining), Vec::new());
+                }
             }
         }
     });
+}
+
+/// Отменяет системный таймер и запоминает ошибку для интерфейса.
+fn cancel_shutdown_command(
+    shared: &crate::auto_shutdown::AutoShutdown,
+    last_error: &mut Option<String>,
+) {
+    if let Err(err) = auto_shutdown::cancel_system_shutdown() {
+        shared.set_error(err.clone());
+        log_auto_shutdown_error(last_error, format!("не удалось отменить выключение: {err}"));
+    }
 }
 
 /// Отправляет событие автовыключения; сбой отправки не должен ронять задачу.
@@ -840,8 +902,19 @@ fn emit_auto_shutdown(
     app: &AppHandle,
     last_error: &mut Option<String>,
     pending_seconds: Option<u32>,
+    blockers: Vec<auto_shutdown::AutoShutdownBlocker>,
 ) {
-    let event = AutoShutdownEvent { pending_seconds };
+    let Some(engine) = app.try_state::<AppEngine>() else {
+        return;
+    };
+    let enabled = engine.settings().auto_shutdown;
+    let error = engine.auto_shutdown_handle().error();
+    let event = AutoShutdownEvent {
+        enabled,
+        pending_seconds,
+        blockers,
+        error,
+    };
     if let Err(err) = app.emit(AUTO_SHUTDOWN_EVENT, event) {
         log_auto_shutdown_error(
             last_error,

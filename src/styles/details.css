@@ -445,11 +445,29 @@
 
 .tracker-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 6px;
   padding: 4px 0;
   border-bottom: 1px solid var(--color-border);
+}
+
+.tracker-row__state {
+  min-width: 34px;
+  color: var(--color-text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.tracker-row.is-ok .tracker-row__state {
+  color: var(--color-success-ink);
+}
+
+.tracker-row.is-error .tracker-row__state,
+.tracker-row.is-error .tracker-row__url {
+  color: var(--color-danger-ink);
 }
 
 .tracker-row:last-child {

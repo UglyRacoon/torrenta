@@ -42,7 +42,7 @@ pub use bitfield::Bitfield;
 pub use engine::{
     AddOptions, AddSource, ContentLayout, Diagnostics, EncryptionMode, EngineConfig, EngineError,
     EngineEvent, FilePriority, FileView, GlobalTotals, PreviewFile, ResumeData, TorrentManager,
-    TorrentPreview, TorrentSnapshot, TorrentState,
+    TorrentPreview, TorrentSnapshot, TorrentState, TrackerHealthState, TrackerStatus,
 };
 pub use magnet::{Magnet, MagnetError};
 pub use metainfo::{FileEntry, InfoHash, Metainfo, MetainfoError};

@@ -15,6 +15,7 @@
 pub(crate) mod peer;
 pub(crate) mod torrent;
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -257,46 +258,52 @@ fn update_schedule_limits(inner: &Inner) {
 /// Клиентом пользуются трекеры, magnet-запросы и web seeds. Торренты держат
 /// `Arc` на слот, а не сам клиент, поэтому смена настроек (например, прокси)
 /// подхватывается уже добавленными торрентами без перезапуска.
+///
+/// Внутри хранится `Result`: если настроенный прокси не удалось применить,
+/// запросы не должны молча идти напрямую в обход прокси.
 #[derive(Debug, Clone)]
 pub(crate) struct HttpClient {
-    inner: Arc<RwLock<reqwest::Client>>,
+    inner: Arc<RwLock<Result<reqwest::Client, String>>>,
 }
 
 impl HttpClient {
-    fn new(client: reqwest::Client) -> Self {
+    fn new(client: Result<reqwest::Client, String>) -> Self {
         HttpClient {
             inner: Arc::new(RwLock::new(client)),
         }
     }
 
     /// Снимок текущего клиента: `reqwest::Client` клонируется дёшево (общий пул).
-    pub(crate) fn get(&self) -> reqwest::Client {
+    pub(crate) fn get(&self) -> Result<reqwest::Client, String> {
         rd(&self.inner).clone()
     }
 
     /// Подменяет клиента: новые запросы пойдут уже через него.
-    fn replace(&self, client: reqwest::Client) {
+    fn replace(&self, client: Result<reqwest::Client, String>) {
         *wr(&self.inner) = client;
     }
 }
 
 /// Собирает HTTP-клиент под текущие настройки (в первую очередь — прокси).
-fn build_http(config: &EngineConfig) -> reqwest::Client {
+fn build_http(config: &EngineConfig) -> Result<reqwest::Client, String> {
+    // `.no_proxy()` отключает системные HTTP_PROXY/HTTPS_PROXY: у движка один
+    // явный источник настройки прокси, и поведение не должно зависеть от
+    // переменных окружения машины.
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .user_agent(peerid::client_name(&peerid::generate_peer_id()))
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(40));
-    // Конфигурация уже прошла `sanitized()`, поэтому спецификация разбирается
-    // без ошибок; нераспознанную молча игнорируем — сеть пойдёт напрямую.
-    let proxy = config
-        .proxy
-        .as_deref()
-        .and_then(|spec| crate::proxy::ProxyConfig::parse(spec).ok())
-        .and_then(|proxy| reqwest::Proxy::all(proxy.to_url()).ok());
-    if let Some(proxy) = proxy {
+    if let Some(spec) = config.proxy.as_deref() {
+        let parsed = crate::proxy::ProxyConfig::parse(spec)
+            .map_err(|err| format!("некорректный прокси {spec}: {err}"))?;
+        let proxy = reqwest::Proxy::all(parsed.to_url())
+            .map_err(|err| format!("не удалось применить прокси {spec}: {err}"))?;
         builder = builder.proxy(proxy);
     }
-    builder.build().unwrap_or_default()
+    builder
+        .build()
+        .map_err(|err| format!("не удалось создать HTTP-клиент: {err}"))
 }
 
 /// Читает ровно `buf.len()` байт с таймаутом.
@@ -693,6 +700,33 @@ pub struct PeerView {
     pub is_seed: bool,
 }
 
+/// Состояние трекера для UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerHealthState {
+    /// Ещё не опрашивался.
+    Unknown,
+    /// Последнее объявление прошло успешно.
+    Ok,
+    /// Последняя попытка завершилась ошибкой.
+    Error,
+}
+
+/// Статус одного трекера торрента.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerStatus {
+    /// Адрес трекера.
+    pub url: String,
+    /// Итог последней попытки.
+    pub state: TrackerHealthState,
+    /// Причина последней ошибки (для человека).
+    pub message: Option<String>,
+    /// Сколько пиров вернул трекер в последнем успешном ответе.
+    pub peers: u32,
+    /// Серия неудач подряд.
+    pub consecutive_failures: u32,
+}
+
 /// Полный снимок торрента для UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TorrentSnapshot {
@@ -747,6 +781,8 @@ pub struct TorrentSnapshot {
     pub added_at: i64,
     pub files: Vec<FileView>,
     pub trackers: Vec<String>,
+    /// Статусы трекеров в том же порядке, что и `trackers`.
+    pub tracker_status: Vec<TrackerStatus>,
     pub peers: Vec<PeerView>,
 }
 
@@ -1082,6 +1118,10 @@ fn seed_limit_hit(limit_ratio: f64, limit_minutes: u32, ratio: f64, seeding: Dur
 pub(crate) struct Stats {
     pub(crate) name: RwLock<String>,
     pub(crate) error: RwLock<Option<String>>,
+    /// Текущая ошибка в состоянии `Error` вызвана недоступностью всех трекеров
+    /// (тогда успешный announce вправе её снять). Ошибки диска/метаданных не
+    /// трогаем.
+    pub(crate) tracker_error: AtomicBool,
     pub(crate) state: Mutex<TorrentState>,
     pub(crate) total_bytes: AtomicU64,
     /// Сколько байт занимают выбранные файлы.
@@ -1107,6 +1147,8 @@ pub(crate) struct Stats {
     pub(crate) swarm_leechers: AtomicU32,
     pub(crate) files: RwLock<Vec<FileView>>,
     pub(crate) trackers: RwLock<Vec<String>>,
+    /// Здоровье каждого трекера по URL; чистится при смене списка.
+    pub(crate) tracker_health: RwLock<BTreeMap<String, TrackerStatus>>,
     pub(crate) peers: RwLock<Vec<PeerView>>,
     last_down: AtomicU64,
     last_up: AtomicU64,
@@ -1188,6 +1230,7 @@ impl Stats {
         Stats {
             name: RwLock::new(name),
             error: RwLock::new(None),
+            tracker_error: AtomicBool::new(false),
             state: Mutex::new(state),
             total_bytes: AtomicU64::new(0),
             wanted_bytes: AtomicU64::new(0),
@@ -1206,6 +1249,7 @@ impl Stats {
             swarm_leechers: AtomicU32::new(0),
             files: RwLock::new(Vec::new()),
             trackers: RwLock::new(Vec::new()),
+            tracker_health: RwLock::new(BTreeMap::new()),
             peers: RwLock::new(Vec::new()),
             last_down: AtomicU64::new(0),
             last_up: AtomicU64::new(0),
@@ -1246,6 +1290,76 @@ impl Stats {
                 priority: FilePriority::Normal,
             })
             .collect();
+    }
+
+    /// Заменяет список трекеров, сохраняя статусы для оставшихся адресов.
+    pub(crate) fn set_trackers(&self, trackers: Vec<String>) {
+        let mut health = wr(&self.tracker_health);
+        health.retain(|url, _| trackers.contains(url));
+        for url in &trackers {
+            health.entry(url.clone()).or_insert_with(|| TrackerStatus {
+                url: url.clone(),
+                state: TrackerHealthState::Unknown,
+                message: None,
+                peers: 0,
+                consecutive_failures: 0,
+            });
+        }
+        *wr(&self.trackers) = trackers;
+    }
+
+    /// Статусы трекеров в порядке списка торрента.
+    pub(crate) fn tracker_statuses(&self) -> Vec<TrackerStatus> {
+        let urls = rd(&self.trackers).clone();
+        let health = rd(&self.tracker_health);
+        urls.into_iter()
+            .map(|url| {
+                health.get(&url).cloned().unwrap_or(TrackerStatus {
+                    url,
+                    state: TrackerHealthState::Unknown,
+                    message: None,
+                    peers: 0,
+                    consecutive_failures: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Отмечает успешное объявление трекера.
+    pub(crate) fn tracker_succeeded(&self, url: &str, peers: usize) {
+        let mut health = wr(&self.tracker_health);
+        let entry = health
+            .entry(url.to_string())
+            .or_insert_with(|| TrackerStatus {
+                url: url.to_string(),
+                state: TrackerHealthState::Unknown,
+                message: None,
+                peers: 0,
+                consecutive_failures: 0,
+            });
+        entry.state = TrackerHealthState::Ok;
+        entry.message = None;
+        entry.peers = peers.min(u32::MAX as usize) as u32;
+        entry.consecutive_failures = 0;
+    }
+
+    /// Отмечает неудачное объявление и возвращает длину серии неудач.
+    pub(crate) fn tracker_failed(&self, url: &str, message: &str) -> u32 {
+        let mut health = wr(&self.tracker_health);
+        let entry = health
+            .entry(url.to_string())
+            .or_insert_with(|| TrackerStatus {
+                url: url.to_string(),
+                state: TrackerHealthState::Unknown,
+                message: None,
+                peers: 0,
+                consecutive_failures: 0,
+            });
+        entry.state = TrackerHealthState::Error;
+        entry.message = Some(message.to_string());
+        entry.peers = 0;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.consecutive_failures
     }
 
     /// Обновляет отметки выбранных файлов, приоритеты и объём нужных данных.
@@ -1783,12 +1897,14 @@ impl TorrentHandle {
             return;
         }
         *wr(&self.stats.error) = None;
+        self.stats.tracker_error.store(false, Ordering::Relaxed);
         self.set_state(TorrentState::Queued);
     }
     /// Переводит торрент в состояние ошибки и уведомляет подписчиков.
     pub(crate) fn fail(&self, message: impl Into<String>) {
         let message = message.into();
         *wr(&self.stats.error) = Some(message.clone());
+        self.stats.tracker_error.store(false, Ordering::Relaxed);
         *lk(&self.stats.state) = TorrentState::Error;
         let _ = self.env.events.send(EngineEvent::StateChanged {
             id: self.id,
@@ -1945,6 +2061,7 @@ impl TorrentHandle {
             added_at: self.added_at,
             files,
             trackers: rd(&self.stats.trackers).clone(),
+            tracker_status: self.stats.tracker_statuses(),
             peers: rd(&self.stats.peers).clone(),
         }
     }
@@ -2324,6 +2441,16 @@ impl TorrentManager {
         Ok(())
     }
 
+    /// Готов ли рантайм торрента (метаданные получены).
+    ///
+    /// Для magnet-ссылки до получения метаданных возвращает `false`: карту
+    /// кусков в этот момент применить нельзя, её нужно отложить.
+    pub fn runtime_ready(&self, id: u64) -> bool {
+        self.find(id)
+            .map(|handle| handle.runtime_clone().is_some())
+            .unwrap_or(false)
+    }
+
     /// Трекеры торрента в порядке метаданных с добавленными вручную в конце.
     pub fn trackers(&self, id: u64) -> Result<Vec<String>, EngineError> {
         let handle = self.find(id).ok_or(EngineError::NotFound(id))?;
@@ -2338,7 +2465,7 @@ impl TorrentManager {
         self.ensure_background();
         let handle = self.find(id).ok_or(EngineError::NotFound(id))?;
         let trackers = normalize_trackers(urls)?;
-        *wr(&handle.stats.trackers) = trackers;
+        handle.stats.set_trackers(trackers);
         if let Some(runtime) = handle.runtime_clone() {
             runtime.refresh_trackers();
         }
@@ -2453,7 +2580,7 @@ impl TorrentManager {
         };
         let mut candidates: Vec<SocketAddr> = Vec::new();
         // Снимок HTTP-клиента: прокси берётся из настроек на момент вызова.
-        let http = self.inner.http.get();
+        let http = self.inner.http.get().map_err(EngineError::Io)?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -2818,7 +2945,7 @@ impl TorrentManager {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let stats = Arc::new(Stats::new(name, state));
         if let Some(magnet) = &magnet {
-            *wr(&stats.trackers) = magnet.trackers.clone();
+            stats.set_trackers(magnet.trackers.clone());
         }
         let limits = Arc::new(RwLock::new(Limits::default()));
         Arc::new(TorrentHandle {
