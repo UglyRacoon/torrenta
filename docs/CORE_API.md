@@ -384,13 +384,15 @@ pub async fn unmap_port(mapping: &PortMapping);
 ```rust
 pub struct EngineConfig {
     pub download_dir: PathBuf,
-    pub max_peers_per_torrent: usize,   // по умолчанию 200 (1.8; было 50), верхняя граница 500
+    pub max_peers_per_torrent: usize,   // 1.9.5: по умолчанию 100, границы 1..=500
+    pub global_max_connections: usize,  // 1.9.5: общий лимит соединений клиента, по умолчанию 400 (1..=2000)
+    pub connection_speed: usize,        // 1.9.5: темп новых исходящих подключений, по умолчанию 10/с (1..=100)
     pub download_limit_kib: u32,        // 0 = без лимита
     pub upload_limit_kib: u32,          // 0 = без лимита
     pub listen_port: u16,               // 0 = свободный порт
     pub seed_after_complete: bool,      // по умолчанию true
-    pub max_active_downloads: usize,    // 1.3: 0 = без ограничения
-    pub max_active_seeds: usize,        // 1.3: 0 = без ограничения
+    pub max_active_downloads: usize,    // 1.3: 0 = без ограничения; с 1.9.5 по умолчанию 5
+    pub max_active_seeds: usize,        // 1.3: 0 = без ограничения; с 1.9.5 по умолчанию 5
     // 1.6
     pub dht: bool,                      // по умолчанию true: искать пиров через DHT (BEP 5)
     pub dht_port: u16,                  // 0 = свободный UDP-порт узла DHT

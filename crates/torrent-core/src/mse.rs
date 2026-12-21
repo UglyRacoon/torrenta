@@ -46,7 +46,10 @@ pub const PROVIDE_PLAINTEXT: u32 = 0x01;
 /// Бит «RC4-шифрование» в `crypto_provide`.
 pub const PROVIDE_RC4: u32 = 0x02;
 /// Ограничение на любое чтение при рукопожатии.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// 5 секунд: молчащий после TCP-connect пир не должен держать слот попытки
+/// и запись conntrack по 10 секунд.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Арифметика 768-битных чисел
@@ -819,7 +822,7 @@ pub async fn accept_with_prefix<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn timeout_write() -> Duration {
-    Duration::from_secs(10)
+    Duration::from_secs(5)
 }
 
 impl MseStream<TcpStream> {

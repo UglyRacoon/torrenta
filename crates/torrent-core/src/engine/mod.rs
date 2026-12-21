@@ -15,7 +15,7 @@
 pub(crate) mod peer;
 pub(crate) mod torrent;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ pub(crate) const REQUEST_WINDOW_MAX: usize = 512;
 /// казался маленьким даже там, где у qBittorrent сотни сидов: трекер отдавал
 /// первую горстку и мы в неё упирались. Просим с запасом, лишние адреса
 /// оседают в очереди кандидатов и подключаются по мере освобождения мест.
-pub(crate) const ANNOUNCE_NUM_WANT: u32 = 200;
+pub(crate) const ANNOUNCE_NUM_WANT: u32 = 50;
 /// Период тика статистики.
 /// Сколько входящих рукопожатий обслуживаем одновременно.
 ///
@@ -342,6 +342,14 @@ pub struct EngineConfig {
     /// торрент, даже если трекер отдал сотни адресов. Берём 200 как компромисс
     /// между скоростью и числом сокетов/дескрипторов.
     pub max_peers_per_torrent: usize,
+    /// Общий лимит TCP-соединений с пирами на весь клиент.
+    ///
+    /// Держит conntrack домашнего роутера под контролем: без него 12 торрентов
+    /// по 200 пиров дают до 2400 сокетов и десятки тысяч записей NAT.
+    pub global_max_connections: usize,
+    /// Сколько новых исходящих подключений разрешено начинать в секунду
+    /// на весь клиент (глобальный token-bucket для кондукторов всех торрентов).
+    pub connection_speed: usize,
     /// Ограничение скорости загрузки, КиБ/с (0 — без ограничения).
     pub download_limit_kib: u32,
     /// Ограничение скорости отдачи, КиБ/с (0 — без ограничения).
@@ -406,7 +414,11 @@ const MAX_TRACKERS: usize = 100;
 /// Не даём выставить «бесконечно»: каждое соединение — сокет, задача tokio и
 /// буфер приёма, а планировщик обходится по всем пирам на каждом тике движка.
 /// 500 — примерно как `connections_limit_per_torrent` у libtorrent.
-const MAX_PEERS_PER_TORRENT: usize = 500;
+pub(crate) const MAX_PEERS_PER_TORRENT: usize = 500;
+/// Верхняя граница общего лимита соединений клиента.
+pub(crate) const MAX_GLOBAL_CONNECTIONS: usize = 2000;
+/// Верхняя граница темпа новых исходящих подключений, шт/с.
+pub(crate) const MAX_CONNECTION_SPEED: usize = 100;
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -415,13 +427,15 @@ impl Default for EngineConfig {
             content_layout: ContentLayout::Original,
             encryption: EncryptionMode::Preferred,
             utp: true,
-            max_peers_per_torrent: 200,
+            max_peers_per_torrent: 100,
+            global_max_connections: 400,
+            connection_speed: 10,
             download_limit_kib: 0,
             upload_limit_kib: 0,
             listen_port: 0,
             seed_after_complete: true,
-            max_active_downloads: 0,
-            max_active_seeds: 0,
+            max_active_downloads: 5,
+            max_active_seeds: 5,
             dht: true,
             dht_port: 0,
             pex: true,
@@ -447,6 +461,8 @@ impl EngineConfig {
             self.download_dir = default_download_dir();
         }
         self.max_peers_per_torrent = self.max_peers_per_torrent.clamp(1, MAX_PEERS_PER_TORRENT);
+        self.global_max_connections = self.global_max_connections.clamp(1, MAX_GLOBAL_CONNECTIONS);
+        self.connection_speed = self.connection_speed.clamp(1, MAX_CONNECTION_SPEED);
         // 0 — «без ограничения», поэтому нижняя граница именно 0.
         self.max_active_downloads = self.max_active_downloads.min(MAX_ACTIVE_LIMIT);
         self.max_active_seeds = self.max_active_seeds.min(MAX_ACTIVE_LIMIT);
@@ -857,6 +873,20 @@ pub struct Diagnostics {
     pub active: usize,
     /// Подключённых пиров по всем торрентам.
     pub peers: usize,
+    /// Установленных соединений по глобальному счётчику.
+    pub connections: usize,
+    /// Исходящих попыток подключения в процессе.
+    pub connecting: usize,
+    /// Глобальный лимит соединений из настроек.
+    pub global_max_connections: usize,
+    /// Настроенный глобальный темп новых подключений, попыток/с.
+    pub connection_speed: usize,
+    /// Фактических попыток за последнюю секунду.
+    pub dial_attempts_per_sec: usize,
+    /// Всего исходящих попыток с момента запуска.
+    pub dial_attempts_total: u64,
+    /// Суммарная длина очередей кандидатов на подключение.
+    pub pending_candidates: usize,
     /// Суммарная скорость загрузки, байт/с.
     pub download_bps: u64,
     /// Суммарная скорость отдачи, байт/с.
@@ -2107,6 +2137,157 @@ fn normalize_trackers(urls: Vec<String>) -> Result<Vec<String>, EngineError> {
     Ok(out)
 }
 
+/// Снимок глобального учёта соединений для диагностики.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ConnectionSnapshot {
+    /// Установлено соединений с пирами по всем торрентам.
+    pub peers: usize,
+    /// Исходящих попыток подключения в процессе (TCP/uTP/handshake).
+    pub attempts: usize,
+    /// Сколько новых попыток начато за последнюю секунду.
+    pub attempts_last_second: usize,
+    /// Всего исходящих попыток с момента запуска.
+    pub attempts_total: u64,
+}
+
+#[derive(Debug)]
+struct ConnectionState {
+    /// Зарегистрированные пиры (исходящие и входящие).
+    peers: usize,
+    /// Начатые, но ещё не завершившиеся исходящие попытки.
+    attempts: usize,
+    /// Токены глобального темпа подключений.
+    tokens: f64,
+    last: Instant,
+    /// Времена попыток за последнюю секунду — для диагностики.
+    recent: VecDeque<Instant>,
+    attempts_total: u64,
+}
+
+/// Глобальный лимит соединений и token-bucket темпа подключений.
+///
+/// Один на весь менеджер: лимит действует на все торренты вместе, иначе
+/// 12 торрентов по 200 пиров дают до 2400 сокетов и забивают conntrack
+/// домашнего роутера. Попытка подключения резервирует слот ещё до TCP/uTP,
+/// а после успешного handshake превращается в зарегистрированного пира.
+pub(crate) struct SharedConnections {
+    state: Mutex<ConnectionState>,
+}
+
+impl SharedConnections {
+    pub(crate) fn new() -> SharedConnections {
+        SharedConnections {
+            // Стартуем с пустым ведром: первые подключения пойдут с темпом
+            // connection_speed, а не burst-ом на сотни сокетов.
+            state: Mutex::new(ConnectionState {
+                peers: 0,
+                attempts: 0,
+                tokens: 0.0,
+                last: Instant::now(),
+                recent: VecDeque::new(),
+                attempts_total: 0,
+            }),
+        }
+    }
+
+    fn prune_recent(recent: &mut VecDeque<Instant>, now: Instant) {
+        while recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) > Duration::from_secs(1))
+        {
+            recent.pop_front();
+        }
+    }
+
+    fn refill(state: &mut ConnectionState, now: Instant, speed: usize) {
+        let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
+        if elapsed > 0.0 {
+            let rate = speed.max(1) as f64;
+            state.tokens = (state.tokens + elapsed * rate).min(rate);
+            state.last = now;
+        }
+        Self::prune_recent(&mut state.recent, now);
+    }
+
+    /// Пытается начать исходящую попытку в момент `now`.
+    ///
+    /// Учитывает и глобальный лимит (`peers + attempts < max_connections`), и
+    /// общий темп (`speed` попыток/с). Возвращает `false`, если слот или
+    /// токен недоступны — адрес остаётся в очереди до следующего такта.
+    pub(crate) fn try_begin_attempt_at(
+        &self,
+        now: Instant,
+        max_connections: usize,
+        speed: usize,
+    ) -> bool {
+        let limit = max_connections.max(1);
+        let mut state = lk(&self.state);
+        Self::refill(&mut state, now, speed);
+        if state.peers + state.attempts >= limit || state.tokens < 1.0 {
+            return false;
+        }
+        state.tokens -= 1.0;
+        state.attempts += 1;
+        state.attempts_total = state.attempts_total.saturating_add(1);
+        state.recent.push_back(now);
+        true
+    }
+
+    /// То же с текущим временем.
+    pub(crate) fn try_begin_attempt(&self, max_connections: usize, speed: usize) -> bool {
+        self.try_begin_attempt_at(Instant::now(), max_connections, speed)
+    }
+
+    /// Завершает зарезервированную исходящую попытку успешной регистрацией пира.
+    ///
+    /// Возвращает `false`, если глобальный лимит успел уменьшиться и места уже
+    /// нет; резервирование попытки при этом уже снято.
+    pub(crate) fn finish_attempt_as_peer(&self, max_connections: usize) -> bool {
+        let mut state = lk(&self.state);
+        state.attempts = state.attempts.saturating_sub(1);
+        if state.peers >= max_connections.max(1) {
+            return false;
+        }
+        state.peers += 1;
+        true
+    }
+
+    /// Завершает резервированную попытку без пира (ошибка/таймаут).
+    pub(crate) fn finish_attempt_failed(&self) {
+        let mut state = lk(&self.state);
+        state.attempts = state.attempts.saturating_sub(1);
+    }
+
+    /// Регистрирует входящее соединение, если есть место под глобальный лимит.
+    pub(crate) fn try_register_incoming(&self, max_connections: usize) -> bool {
+        let mut state = lk(&self.state);
+        if state.peers + state.attempts >= max_connections.max(1) {
+            return false;
+        }
+        state.peers += 1;
+        true
+    }
+
+    /// Снимает зарегистрированного пира (сессия закрылась).
+    pub(crate) fn peer_closed(&self) {
+        let mut state = lk(&self.state);
+        state.peers = state.peers.saturating_sub(1);
+    }
+
+    /// Снимок для диагностики.
+    pub(crate) fn snapshot(&self) -> ConnectionSnapshot {
+        let now = Instant::now();
+        let mut state = lk(&self.state);
+        Self::prune_recent(&mut state.recent, now);
+        ConnectionSnapshot {
+            peers: state.peers,
+            attempts: state.attempts,
+            attempts_last_second: state.recent.len(),
+            attempts_total: state.attempts_total,
+        }
+    }
+}
+
 struct Inner {
     config: Arc<RwLock<EngineConfig>>,
     handles: RwLock<Vec<Arc<TorrentHandle>>>,
@@ -2122,6 +2303,10 @@ struct Inner {
     shutdown: Arc<AtomicBool>,
     /// Общие на сессию ведра лимитов скорости: глобальный потолок один на всех.
     limiters: Arc<SharedLimiters>,
+    /// Общий лимит соединений и темп исходящих подключений на весь клиент.
+    connections: Arc<SharedConnections>,
+    /// Один общий исходящий UDP-сокет для uTP (лениво создаётся при первом подключении).
+    utp_out: crate::utp::OutboundUtp,
     /// Проброшенные на роутере порты: нужны, чтобы снять их при остановке.
     mapping: tokio::sync::Mutex<Vec<PortMapping>>,
     /// Узел DHT сессии; поднимается и гасится вместе с настройкой `dht`.
@@ -2165,6 +2350,8 @@ impl TorrentManager {
                 background: AtomicBool::new(false),
                 shutdown: Arc::new(AtomicBool::new(false)),
                 limiters: Arc::new(SharedLimiters::new()),
+                connections: Arc::new(SharedConnections::new()),
+                utp_out: crate::utp::OutboundUtp::default(),
                 mapping: tokio::sync::Mutex::new(Vec::new()),
                 dht: Arc::new(RwLock::new(None)),
                 limits_now: Arc::new(EffectiveLimits::default()),
@@ -2198,18 +2385,26 @@ impl TorrentManager {
         if previous.proxy != config.proxy {
             self.inner.http.replace(build_http(&config));
         }
+        let mapping_changed = previous.port_mapping != config.port_mapping;
+        let dht_changed = previous.dht != config.dht || previous.dht_port != config.dht_port;
         *wr(&self.inner.config) = config;
         // Расписание могло включиться/выключиться или сменить окно: лимиты
         // пересчитываем сразу, не дожидаясь тика.
         update_schedule_limits(&self.inner);
         // Лимиты активных торрентов могли поменяться — сразу пересобираем очередь.
         self.schedule();
-        // Проброс порта мог быть включён или выключен: применяем в фоне.
+        // Проброс порта и DHT перезапускаем только при изменении их настроек:
+        // иначе каждое сохранение любого параметра заново запускало бы SSDP-
+        // поиск роутера и DHT-бутстрап (лишний шум в сети).
         if let Some(runtime) = rd(&self.inner.rt).clone() {
-            let inner = self.inner.clone();
-            runtime.spawn(async move { refresh_port_mapping(&inner).await });
-            let inner = self.inner.clone();
-            runtime.spawn(async move { refresh_dht(&inner).await });
+            if mapping_changed {
+                let inner = self.inner.clone();
+                runtime.spawn(async move { refresh_port_mapping(&inner).await });
+            }
+            if dht_changed {
+                let inner = self.inner.clone();
+                runtime.spawn(async move { refresh_dht(&inner).await });
+            }
         }
     }
 
@@ -2518,6 +2713,7 @@ impl TorrentManager {
             Err(_) => None,
         };
         let totals = self.totals();
+        let conn = self.inner.connections.snapshot();
         let mut diagnostics = Diagnostics {
             listen_port: self.inner.listen_port,
             dht: config.dht,
@@ -2538,12 +2734,22 @@ impl TorrentManager {
             torrents: totals.torrents as usize,
             active: totals.active as usize,
             peers: 0,
+            connections: conn.peers,
+            connecting: conn.attempts,
+            global_max_connections: config.global_max_connections,
+            connection_speed: config.connection_speed,
+            dial_attempts_per_sec: conn.attempts_last_second,
+            dial_attempts_total: conn.attempts_total,
+            pending_candidates: 0,
             download_bps: totals.down_rate.max(0.0) as u64,
             upload_bps: totals.up_rate.max(0.0) as u64,
             uptime_secs: self.inner.started.elapsed().as_secs(),
         };
         for handle in self.handles() {
             diagnostics.peers += handle.stats.peers_connected.load(Ordering::Relaxed) as usize;
+            if let Some(runtime) = handle.runtime_clone() {
+                diagnostics.pending_candidates += runtime.pending_len();
+            }
         }
         diagnostics
     }
@@ -2963,6 +3169,8 @@ impl TorrentManager {
                 shutdown: self.inner.shutdown.clone(),
                 limits: limits.clone(),
                 shared: self.inner.limiters.clone(),
+                connections: self.inner.connections.clone(),
+                utp_out: self.inner.utp_out.clone(),
                 dht: self.inner.dht.clone(),
                 now: self.inner.limits_now.clone(),
             },
@@ -3829,5 +4037,84 @@ mod tests {
             manager.reannounce(42),
             Err(EngineError::NotFound(42))
         ));
+    }
+
+    #[test]
+    fn config_defaults_and_limits_are_consistent() {
+        let config = EngineConfig::default();
+        assert_eq!(config.max_peers_per_torrent, 100);
+        assert_eq!(config.global_max_connections, 400);
+        assert_eq!(config.connection_speed, 10);
+        assert_eq!(config.max_active_downloads, 5);
+        assert_eq!(config.max_active_seeds, 5);
+
+        // Верхняя граница пиров на торрент — 500, а не молчаливые 200.
+        for (value, expected) in [(0, 1), (1, 1), (200, 200), (500, 500), (501, 500)] {
+            let sanitized = EngineConfig {
+                max_peers_per_torrent: value,
+                ..EngineConfig::default()
+            }
+            .sanitized();
+            assert_eq!(
+                sanitized.max_peers_per_torrent, expected,
+                "max_peers={value}"
+            );
+        }
+        let sanitized = EngineConfig {
+            global_max_connections: 0,
+            connection_speed: 0,
+            ..EngineConfig::default()
+        }
+        .sanitized();
+        assert_eq!(sanitized.global_max_connections, 1);
+        assert_eq!(sanitized.connection_speed, 1);
+        let huge = EngineConfig {
+            global_max_connections: usize::MAX,
+            connection_speed: usize::MAX,
+            ..EngineConfig::default()
+        }
+        .sanitized();
+        assert_eq!(huge.global_max_connections, MAX_GLOBAL_CONNECTIONS);
+        assert_eq!(huge.connection_speed, MAX_CONNECTION_SPEED);
+    }
+
+    #[test]
+    fn shared_connection_budget_paces_and_caps_attempts() {
+        let budget = SharedConnections::new();
+        let start = Instant::now();
+        assert!(!budget.try_begin_attempt_at(start, 1000, 10));
+        let mut started = 0usize;
+        // 30 секунд шагами по 10 мс: темп 10/с даёт не больше 300 попыток.
+        for step in 1..=3000u64 {
+            let now = start + Duration::from_millis(step * 10);
+            if budget.try_begin_attempt_at(now, 1000, 10) {
+                started += 1;
+                budget.finish_attempt_failed();
+            }
+        }
+        assert!(started <= 300, "за 30 с начато {started} попыток (>300)");
+        assert!(started >= 295, "темп слишком низкий: {started} за 30 с");
+        assert_eq!(budget.snapshot().attempts_total, started as u64);
+
+        // Глобальный лимит: резервирование попытки занимает слот до регистрации,
+        // а суммарно активных пиров и попыток больше лимита не бывает.
+        let budget = SharedConnections::new();
+        let t = start + Duration::from_secs(10);
+        assert!(budget.try_begin_attempt_at(t, 2, 100));
+        assert!(budget.try_begin_attempt_at(t, 2, 100));
+        assert!(
+            !budget.try_begin_attempt_at(t, 2, 100),
+            "третий слот сверх лимита 2 недопустим"
+        );
+        assert!(budget.finish_attempt_as_peer(2));
+        assert!(budget.finish_attempt_as_peer(2));
+        assert_eq!(budget.snapshot().peers, 2);
+        assert!(!budget.try_begin_attempt_at(t, 2, 100));
+        budget.peer_closed();
+        assert!(budget.try_begin_attempt_at(t + Duration::from_secs(1), 2, 100));
+        budget.finish_attempt_failed();
+        assert_eq!(budget.snapshot().attempts, 0);
+        // Входящее соединение тоже упирается в общий лимит.
+        assert!(!budget.try_register_incoming(1));
     }
 }

@@ -625,7 +625,9 @@ export async function createMockApi(): Promise<EngineApi> {
 
   const settings: SettingsDto = {
     download_dir: DOWNLOADS,
-    max_peers: 200,
+    max_peers: 100,
+    global_max_connections: 400,
+    connection_speed: 10,
     download_limit_kib: 0,
     upload_limit_kib: 0,
     listen_port: 51413,
@@ -634,8 +636,8 @@ export async function createMockApi(): Promise<EngineApi> {
     autostart: false,
     start_minimized: false,
     close_to_tray: false,
-    max_active_downloads: 0,
-    max_active_seeds: 0,
+    max_active_downloads: 5,
+    max_active_seeds: 5,
     watch_dir: "",
     notify_on_complete: true,
     restore_session: true,
@@ -788,6 +790,13 @@ export async function createMockApi(): Promise<EngineApi> {
       torrents: totals.torrents,
       active: totals.active,
       peers,
+      connections: peers,
+      connecting: 0,
+      global_max_connections: settings.global_max_connections,
+      connection_speed: settings.connection_speed,
+      dial_attempts_per_sec: 0,
+      dial_attempts_total: 0,
+      pending_candidates: 0,
       download_bps: totals.down_rate,
       upload_bps: totals.up_rate,
       uptime_secs: uptime,
@@ -1717,7 +1726,11 @@ export async function createMockApi(): Promise<EngineApi> {
       await delay(180);
       const port = Math.round(next.listen_port);
       settings.download_dir = next.download_dir.trim() || DOWNLOADS;
-      settings.max_peers = clamp(Math.round(next.max_peers), 1, 500) || 200;
+      settings.max_peers = clamp(Math.round(next.max_peers), 1, 500) || 100;
+      settings.global_max_connections =
+        clamp(Math.round(Number(next.global_max_connections) || 0), 1, 2000) || 400;
+      settings.connection_speed =
+        clamp(Math.round(Number(next.connection_speed) || 0), 1, 100) || 10;
       settings.download_limit_kib = Math.max(0, Math.round(next.download_limit_kib));
       settings.upload_limit_kib = Math.max(0, Math.round(next.upload_limit_kib));
       settings.listen_port = port >= 0 && port <= 65535 ? port : 51413;

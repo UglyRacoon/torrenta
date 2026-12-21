@@ -1104,7 +1104,7 @@ export function createModalHost(root: HTMLElement): ModalHost {
     selects.push(downSelect, upSelect);
 
     const port = numberInput(settings.listen_port, { min: "0", max: "65535", step: "1" });
-    const maxPeers = numberInput(settings.max_peers, { min: "1", max: "200", step: "1" });
+    const maxPeers = numberInput(settings.max_peers, { min: "1", max: "500", step: "1" });
 
     // 1.7: расписание скорости — своё окно «с»–«до» и свои лимиты внутри него.
     const scheduleToggle = checkboxRow(
@@ -1392,7 +1392,10 @@ export function createModalHost(root: HTMLElement): ModalHost {
         field("Одновременно скачивать", maxActiveDowns),
         field("Одновременно раздавать", maxActiveSeeds),
       ),
-      h("p", { class: "field__hint", text: "0 — без ограничения." }),
+      h("p", {
+        class: "field__hint",
+        text: "0 — без ограничения: одновременно работают все торренты. Для экономии соединений роутера оставьте 5.",
+      }),
     );
 
     // 1.6: сеть — DHT, PEX, проброс порта на роутере, web seeds, порт DHT и прокси.
@@ -1417,6 +1420,16 @@ export function createModalHost(root: HTMLElement): ModalHost {
       settings.web_seeds ?? true,
     );
     const dhtPort = numberInput(settings.dht_port ?? 0, { min: "0", max: "65535", step: "1" });
+    const globalMaxConnections = numberInput(settings.global_max_connections ?? 400, {
+      min: "1",
+      max: "2000",
+      step: "1",
+    });
+    const connectionSpeed = numberInput(settings.connection_speed ?? 10, {
+      min: "1",
+      max: "100",
+      step: "1",
+    });
     const proxyInput = h("input", {
       class: "input",
       attrs: {
@@ -1444,9 +1457,15 @@ export function createModalHost(root: HTMLElement): ModalHost {
       portMapping.row,
       webSeeds.row,
       h("div", { class: "field-row" }, field("Порт DHT", dhtPort), field("Прокси", proxyInput)),
+      h(
+        "div",
+        { class: "field-row" },
+        field("Максимум соединений всего", globalMaxConnections),
+        field("Новых подключений в секунду", connectionSpeed),
+      ),
       h("p", {
         class: "field__hint",
-        text: "Порт DHT 0 — свободный UDP-порт автоматически. Прокси: пусто — выключен; socks5://host:port или http://host:port, с логином и паролем — socks5://user:pass@host:port.",
+        text: "Порт DHT 0 — свободный UDP-порт автоматически. Прокси: пусто — выключен; socks5://host:port или http://host:port, с логином и паролем — socks5://user:pass@host:port. Общий лимит соединений и темп подключений действуют на все торренты вместе — так роутер не переполняет таблицу NAT.",
       }),
     );
 
@@ -1605,6 +1624,19 @@ export function createModalHost(root: HTMLElement): ModalHost {
       if (!Number.isFinite(peers) || !Number.isInteger(peers) || peers < 1 || peers > 500) {
         return "Пиров на торрент — целое число от 1 до 500";
       }
+      const globalConnections = readNumber(globalMaxConnections);
+      if (
+        !Number.isFinite(globalConnections) ||
+        !Number.isInteger(globalConnections) ||
+        globalConnections < 1 ||
+        globalConnections > 2000
+      ) {
+        return "Максимум соединений — целое число от 1 до 2000";
+      }
+      const speed = readNumber(connectionSpeed);
+      if (!Number.isFinite(speed) || !Number.isInteger(speed) || speed < 1 || speed > 100) {
+        return "Новых подключений в секунду — целое число от 1 до 100";
+      }
       const activeDowns = readNumber(maxActiveDowns);
       const activeSeeds = readNumber(maxActiveSeeds);
       if (!Number.isFinite(activeDowns) || !Number.isInteger(activeDowns) || activeDowns < 0 || activeDowns > 100) {
@@ -1717,6 +1749,8 @@ export function createModalHost(root: HTMLElement): ModalHost {
         ...settings,
         download_dir: dirInput.value.trim(),
         max_peers: Math.round(readNumber(maxPeers)),
+        global_max_connections: Math.round(readNumber(globalMaxConnections)),
+        connection_speed: Math.round(readNumber(connectionSpeed)),
         download_limit_kib: downLimit,
         upload_limit_kib: upLimit,
         listen_port: Math.round(readNumber(port)),

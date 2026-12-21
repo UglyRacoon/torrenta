@@ -101,10 +101,10 @@ const UDP_ACTION_ERROR: u32 = 3;
 
 /// Сколько пиров просить у трекера, если вызывающий не задал `num_want`.
 ///
-/// qBittorrent и Transmission просят 200: трекеры отдают не всех, кто есть в
-/// раздаче, а только случайную выборку, поэтому маленькое `numwant` напрямую
-/// уменьшает пул пиров и скорость скачивания. Раньше здесь стояло 50.
-const DEFAULT_NUM_WANT: u32 = 200;
+/// 50 — как у libtorrent по умолчанию: сотни адресов с каждого из десятков
+/// трекеров переполняли очередь кандидатов и создавали лишние попытки
+/// подключений, забивая conntrack роутера.
+const DEFAULT_NUM_WANT: u32 = 50;
 
 /// Собирает URL announce с query-параметрами.
 ///
@@ -320,7 +320,10 @@ async fn udp_announce_addr(
     );
     packet.extend_from_slice(&0u32.to_be_bytes()); // ip: 0.0.0.0 = «пусть трекер угадает»
     packet.extend_from_slice(&req.key.unwrap_or(0).to_be_bytes());
-    packet.extend_from_slice(&req.num_want.map(|n| n as i32).unwrap_or(-1).to_be_bytes());
+    // Явный num_want (50 по умолчанию), а не -1: не просим у трекера
+    // максимальную выборку пиров.
+    let num_want = req.num_want.unwrap_or(DEFAULT_NUM_WANT) as i32;
+    packet.extend_from_slice(&num_want.to_be_bytes());
     packet.extend_from_slice(&req.port.to_be_bytes());
     debug_assert_eq!(packet.len(), 98);
 
@@ -722,7 +725,7 @@ mod tests {
         let map = query_map(&url);
         assert!(!map.contains_key("event"));
         assert!(!map.contains_key("key"));
-        assert_eq!(map["numwant"], "200");
+        assert_eq!(map["numwant"], "50");
         // Значения по умолчанию для счётчиков.
         assert!(url.starts_with("https://t.example/a?info_hash="));
     }
@@ -952,7 +955,9 @@ mod tests {
         const CONNECTION_ID: u64 = 0x1122_3344_5566_7788;
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server.local_addr().unwrap();
-        let req = request();
+        let mut req = request();
+        // Без явного num_want UDP-annonce обязан просить 50, а не -1.
+        req.num_want = None;
 
         let handle = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -1009,7 +1014,7 @@ mod tests {
             );
             assert_eq!(
                 u32::from_be_bytes(buf[92..96].try_into().unwrap()),
-                req.num_want.unwrap()
+                DEFAULT_NUM_WANT
             );
             assert_eq!(
                 u16::from_be_bytes(buf[96..98].try_into().unwrap()),

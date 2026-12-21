@@ -14,8 +14,8 @@ use sha1::{Digest, Sha1};
 use super::peer;
 use super::{
     effective_limit, lk, rd, wr, EngineConfig, EngineEvent, Flags, HttpClient, Limits, Selection,
-    Stats, TorrentHandle, TorrentState, ANNOUNCE_NUM_WANT, BLOCK_SIZE, REQUEST_WINDOW,
-    REQUEST_WINDOW_MAX, REQUEST_WINDOW_MIN,
+    SharedConnections, Stats, TorrentHandle, TorrentState, ANNOUNCE_NUM_WANT, BLOCK_SIZE,
+    REQUEST_WINDOW, REQUEST_WINDOW_MAX, REQUEST_WINDOW_MIN,
 };
 use crate::bitfield::Bitfield;
 use crate::metainfo::{InfoHash, Metainfo};
@@ -44,10 +44,13 @@ const WEB_SEED_DEADLINE: Duration = Duration::from_secs(90);
 const CONNECT_BURST: usize = 32;
 /// Сколько адресов держим в очереди на подключение.
 ///
-/// Очередь — это буфер между «нашли пира» и «позвонили ему». При 256 адресах
-/// и всплеске DHT/PEX на популярном торренте мы выбрасывали свежие адреса
-/// раньше, чем до них доходила очередь.
-const PENDING_LIMIT: usize = 1024;
+/// Очередь — это буфер между «нашли пира» и «позвонили ему»; 256 адресов
+/// покрывают глобальный темп 10/с на ~25 с и не копят тысячи мёртвых пиров.
+const PENDING_LIMIT: usize = 256;
+/// Предел множества адресов, уже предложенных трекером/пирами.
+const SEEN_LIMIT: usize = 4096;
+/// Предел множества всех когда-либо известных адресов.
+const KNOWN_LIMIT: usize = 8192;
 /// Сколько циклов объявлений держим на один торрент.
 ///
 /// Трекеров в метаинфо бывает десятки, а объявляться всем сразу — это шквал
@@ -104,6 +107,10 @@ pub(crate) struct Env {
     pub(crate) limits: Arc<std::sync::RwLock<Limits>>,
     /// Общие на сессию ведра лимитов скорости (одно на менеджер торрентов).
     pub(crate) shared: Arc<SharedLimiters>,
+    /// Общий лимит соединений и token-bucket темпа подключений.
+    pub(crate) connections: Arc<SharedConnections>,
+    /// Общий исходящий UDP-сокет uTP для всех торрентов.
+    pub(crate) utp_out: crate::utp::OutboundUtp,
     /// Узел DHT сессии: общий слот на все торренты, `None` — DHT выключен.
     pub(crate) dht: Arc<std::sync::RwLock<Option<Arc<crate::dht::Dht>>>>,
     /// Действующие глобальные лимиты с учётом расписания (общие на сессию).
@@ -243,8 +250,87 @@ struct PartialPiece {
 pub(crate) struct RetryEntry {
     /// Когда можно пробовать снова.
     pub(crate) at: Instant,
-    /// Сколько раз уже пробовали (для экспоненциальной паузы).
-    pub(crate) attempts: u32,
+}
+
+/// Ограниченное множество адресов с вытеснением самых старых (FIFO).
+///
+/// Раньше при переполнении `HashSet` просто очищался целиком: дедупликация
+/// «забывала всё», и старые адреса снова наполняли очередь подключений.
+#[derive(Debug)]
+pub(crate) struct BoundedAddrSet {
+    set: HashSet<SocketAddr>,
+    order: VecDeque<SocketAddr>,
+    limit: usize,
+}
+
+impl BoundedAddrSet {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            set: HashSet::with_capacity(limit.min(1024)),
+            order: VecDeque::with_capacity(limit.min(1024)),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Вставляет адрес; `true` — адреса ещё не было.
+    pub(crate) fn insert(&mut self, addr: SocketAddr) -> bool {
+        if !self.set.insert(addr) {
+            return false;
+        }
+        self.order.push_back(addr);
+        while self.set.len() > self.limit {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Удаляет адрес; `true` — он был в множестве.
+    pub(crate) fn remove(&mut self, addr: &SocketAddr) -> bool {
+        if !self.set.remove(addr) {
+            return false;
+        }
+        // Порядок важен только для вытеснения; при удалении подчищаем его,
+        // чтобы повторная вставка не воскресила старую запись.
+        self.order.retain(|item| item != addr);
+        true
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &SocketAddr> {
+        self.order.iter()
+    }
+}
+
+/// Планирует повторную попытку и возвращает назначенную задержку.
+///
+/// Счётчик попыток хранится отдельно от очереди `retry`: запись из очереди
+/// удаляется при `promote_retries`, но серия неудач должна сохраняться до
+/// успешной регистрации пира. Иначе мёртвый адрес долбился каждые 5 секунд.
+fn schedule_retry_in(
+    retry: &mut HashMap<SocketAddr, RetryEntry>,
+    attempts: &mut HashMap<SocketAddr, u32>,
+    addr: SocketAddr,
+    now: Instant,
+) -> RetryEntry {
+    let count = attempts.get(&addr).copied().unwrap_or(0);
+    let entry = RetryEntry {
+        at: now + retry_delay(count),
+    };
+    if !attempts.contains_key(&addr) && attempts.len() >= KNOWN_LIMIT {
+        // Долгая сессия с постоянно новыми мёртвыми адресами не должна
+        // раздувать карту серий неудач бесконечно.
+        if let Some(victim) = attempts.keys().next().copied() {
+            attempts.remove(&victim);
+        }
+    }
+    attempts.insert(addr, count.saturating_add(1));
+    retry.insert(addr, entry);
+    entry
 }
 
 /// Изменяемое состояние торрента под одним мьютексом.
@@ -254,10 +340,10 @@ pub(crate) struct RuntimeState {
     pub(crate) peers: HashMap<u64, PeerRecord>,
     pub(crate) pending: VecDeque<SocketAddr>,
     /// Адреса, которые трекер предложил и мы ещё не отбросили как мёртвые.
-    pub(crate) seen: HashSet<SocketAddr>,
+    pub(crate) seen: BoundedAddrSet,
     /// Все адреса, когда-либо полученные от трекера. Не чистится при закрытии
     /// сессии: именно из него `requeue_peers` восстанавливает очередь после паузы.
-    pub(crate) known: HashSet<SocketAddr>,
+    pub(crate) known: BoundedAddrSet,
     pub(crate) connecting: usize,
     /// Адреса, для которых сейчас идёт исходящая попытка подключения.
     ///
@@ -274,6 +360,8 @@ pub(crate) struct RuntimeState {
     /// при интервале 30 минут отдача «затухала», а после перезапуска
     /// `requeue_peers` давал всплеск — ровно то, что замечал пользователь.
     pub(crate) retry: HashMap<SocketAddr, RetryEntry>,
+    /// Серия неудачных попыток по адресу; сбрасывается только успешным `register`.
+    pub(crate) retry_attempts: HashMap<SocketAddr, u32>,
     /// Адреса, забаненные за повторно испорченные куски (D15): до этого
     /// времени не подключаемся и не принимаем их в очередь.
     pub(crate) banned: HashMap<SocketAddr, Instant>,
@@ -564,12 +652,13 @@ impl Runtime {
                 buffers: HashMap::new(),
                 peers: HashMap::new(),
                 pending: VecDeque::new(),
-                seen: HashSet::new(),
-                known: HashSet::new(),
+                seen: BoundedAddrSet::new(SEEN_LIMIT),
+                known: BoundedAddrSet::new(KNOWN_LIMIT),
                 connecting: 0,
                 dialing: HashSet::new(),
                 cooldown: HashMap::new(),
                 retry: HashMap::new(),
+                retry_attempts: HashMap::new(),
                 banned: HashMap::new(),
                 bad_pieces: HashMap::new(),
                 seed_unchoked: Vec::new(),
@@ -876,7 +965,9 @@ impl Runtime {
     }
 
     pub(crate) fn max_peers(&self) -> usize {
-        rd(&self.env.config).max_peers_per_torrent.clamp(1, 200)
+        rd(&self.env.config)
+            .max_peers_per_torrent
+            .clamp(1, super::MAX_PEERS_PER_TORRENT)
     }
 
     /// Сколько пиров можно набрать исходящими подключениями.
@@ -900,21 +991,19 @@ impl Runtime {
                 continue;
             }
             let addr = SocketAddr::new(peer.ip, peer.port);
-            if state.seen.len() > 4096 {
-                state.seen.clear();
-            }
-            if state.known.len() > 8192 {
-                state.known.clear();
-            }
-            state.known.insert(addr);
+            let now = Instant::now();
             // Забаненный адрес не возвращаем в очередь, пока бан не истёк.
-            if state
-                .banned
-                .get(&addr)
-                .is_some_and(|until| *until > Instant::now())
-            {
+            if state.banned.get(&addr).is_some_and(|until| *until > now) {
                 continue;
             }
+            // Адрес на паузе после неудачной попытки не возвращаем в очередь
+            // раньше срока backoff: трекер может повторять его каждый анонс.
+            if state.retry.get(&addr).is_some_and(|entry| entry.at > now) {
+                continue;
+            }
+            // BoundedAddrSet вытесняет самые старые адреса, а не очищает всё:
+            // дедупликация не «забывает» известных пиров при переполнении.
+            state.known.insert(addr);
             if state.seen.insert(addr) {
                 state.pending.push_back(addr);
             }
@@ -923,7 +1012,11 @@ impl Runtime {
         // свежие адреса последними (и ими же отвечают повторные объявления), а
         // старые в очереди — это те, до которых за минуты так и не дошло.
         while state.pending.len() > PENDING_LIMIT {
-            state.pending.pop_back();
+            if let Some(dropped) = state.pending.pop_back() {
+                // Вытесненный хвост не считаем «уже виденным»: иначе повторный
+                // анонс трекера никогда не смог бы вернуть его в очередь.
+                state.seen.remove(&dropped);
+            }
         }
     }
 
@@ -939,7 +1032,7 @@ impl Runtime {
                 out.push(peer.addr);
             }
         }
-        for addr in &state.known {
+        for addr in state.known.iter() {
             if out.len() >= limit {
                 break;
             }
@@ -955,21 +1048,19 @@ impl Runtime {
     /// [`RETRY_MAX`], чтобы мёртвый адрес не долбился каждые 400 мс.
     fn schedule_retry(&self, addr: SocketAddr) {
         let mut state = lk(&self.state);
-        let attempts = state
-            .retry
-            .get(&addr)
-            .map(|entry| entry.attempts + 1)
-            .unwrap_or(0);
-        state.retry.insert(
-            addr,
-            RetryEntry {
-                at: Instant::now() + retry_delay(attempts),
-                attempts,
-            },
-        );
+        let now = Instant::now();
+        let RuntimeState {
+            retry,
+            retry_attempts,
+            ..
+        } = &mut *state;
+        schedule_retry_in(retry, retry_attempts, addr, now);
     }
 
     /// Возвращает в очередь адреса, у которых истекла пауза.
+    ///
+    /// Серия неудач (`retry_attempts`) при этом не сбрасывается: она живёт до
+    /// успешной регистрации пира в `register`.
     pub(crate) fn promote_retries(&self) {
         let mut state = lk(&self.state);
         let now = Instant::now();
@@ -991,13 +1082,33 @@ impl Runtime {
             {
                 // В начало очереди: именно этот пир недавно был жив и может
                 // снова отдавать или принимать данные.
+                state.known.insert(addr);
+                state.seen.insert(addr);
                 state.pending.push_front(addr);
             }
         }
     }
 
+    /// Берёт следующего кандидата для попытки подключения.
+    ///
+    /// Слот и токен глобального темпа резервируются здесь же: пока лимит
+    /// соединений или темп исчерпаны, адрес остаётся в очереди.
     pub(crate) fn take_candidate(&self) -> Option<SocketAddr> {
+        let (max_connections, speed) = {
+            let config = rd(&self.env.config);
+            (config.global_max_connections, config.connection_speed)
+        };
         let mut state = lk(&self.state);
+        if state.pending.is_empty() {
+            return None;
+        }
+        if !self
+            .env
+            .connections
+            .try_begin_attempt(max_connections, speed)
+        {
+            return None;
+        }
         let addr = state.pending.pop_front()?;
         state.dialing.insert(addr);
         state.connecting += 1;
@@ -1015,6 +1126,7 @@ impl Runtime {
             let mut state = lk(&self.state);
             if state.dialing.remove(&addr) {
                 state.connecting = state.connecting.saturating_sub(1);
+                state.seen.remove(&addr);
                 true
             } else {
                 false
@@ -1023,9 +1135,7 @@ impl Runtime {
         if !released {
             return false;
         }
-        let mut state = lk(&self.state);
-        state.seen.remove(&addr);
-        drop(state);
+        self.env.connections.finish_attempt_failed();
         self.schedule_retry(addr);
         true
     }
@@ -1047,29 +1157,61 @@ impl Runtime {
             .known
             .iter()
             .copied()
-            .filter(|addr| !active.contains(addr))
+            .filter(|addr| {
+                !active.contains(addr)
+                    && !state.dialing.contains(addr)
+                    && !state
+                        .banned
+                        .get(addr)
+                        .is_some_and(|until| *until > Instant::now())
+            })
             .collect();
         // Ограничиваем пачку и проверяем дубли через множество: при 8192
         // известных адресах `contains` на каждый цикл давал O(n²) (D29).
         let mut queued: HashSet<SocketAddr> = state.pending.iter().copied().collect();
         for addr in idle.into_iter().take(PENDING_LIMIT) {
+            if state.pending.len() >= PENDING_LIMIT {
+                break;
+            }
             if queued.insert(addr) {
+                state.seen.insert(addr);
                 state.pending.push_front(addr);
             }
         }
     }
 
+    /// Регистрирует пира (исходящего или входящего) с учётом обоих лимитов.
     pub(crate) fn register(&self, addr: SocketAddr) -> Option<u64> {
-        let max = self.max_peers();
+        let (max, global_max) = {
+            let config = rd(&self.env.config);
+            (self.max_peers(), config.global_max_connections)
+        };
         let mut state = lk(&self.state);
         // Слот кондуктора занимал только исходящий диалог: для входящего
         // соединения уменьшать счётчик нельзя.
-        if state.dialing.remove(&addr) {
+        let was_dialing = state.dialing.remove(&addr);
+        if was_dialing {
             state.connecting = state.connecting.saturating_sub(1);
+        }
+        // Глобальный лимит: резервирование попытки превращается в пира либо
+        // освобождается; входящее соединение занимает свободный слот.
+        let global_ok = if was_dialing {
+            self.env.connections.finish_attempt_as_peer(global_max)
+        } else {
+            self.env.connections.try_register_incoming(global_max)
+        };
+        if !global_ok {
+            if was_dialing {
+                state.seen.remove(&addr);
+                drop(state);
+                self.schedule_retry(addr);
+            }
+            return None;
         }
         // Один адрес — одна сессия: иначе трекер/входящее соединение создают
         // дубль и два слота уходят впустую (D23).
         if state.peers.values().any(|peer| peer.addr == addr) {
+            self.env.connections.peer_closed();
             state.seen.remove(&addr);
             return None;
         }
@@ -1077,6 +1219,7 @@ impl Runtime {
             // Мест нет — адрес не «сжигаем», а возвращаем в очередь. Иначе пир,
             // которому просто не хватило слота, пропадает до конца сессии: он
             // уже в `seen`, повторно трекер его не добавит, а соединения нет.
+            self.env.connections.peer_closed();
             state.seen.remove(&addr);
             if state.pending.len() < PENDING_LIMIT && !state.pending.contains(&addr) {
                 state.pending.push_front(addr);
@@ -1086,12 +1229,16 @@ impl Runtime {
         let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
         let peer = PeerRecord::new(addr, self.meta.info.piece_count());
         state.peers.insert(id, peer);
+        // Успешная регистрация — единственная точка сброса серии неудач.
+        state.retry.remove(&addr);
+        state.retry_attempts.remove(&addr);
         Some(id)
     }
 
     pub(crate) fn unregister(&self, id: u64) {
         let mut state = lk(&self.state);
         if let Some(peer) = state.peers.remove(&id) {
+            self.env.connections.peer_closed();
             state.picker.remove_peer(&peer.have);
             // Адрес снова доступен для подключения: сессия закрылась штатно
             // (пауза, смена торрента), и трекер может предложить его повторно.
@@ -1104,6 +1251,11 @@ impl Runtime {
                 release_piece(&mut state, index);
             }
         }
+    }
+
+    /// Длина очереди кандидатов (для диагностики).
+    pub(crate) fn pending_len(&self) -> usize {
+        lk(&self.state).pending.len()
     }
 
     pub(crate) fn set_client(&self, id: u64, client: String) {
@@ -2620,6 +2772,52 @@ mod tests {
         assert_eq!(retry_delay(3), Duration::from_secs(40));
         assert_eq!(retry_delay(6), Duration::from_secs(300));
         assert_eq!(retry_delay(20), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn retry_backoff_survives_promotions_until_success() {
+        let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let mut retry = HashMap::new();
+        let mut attempts = HashMap::new();
+        let mut now = Instant::now();
+        for expected in [5u64, 10, 20, 40, 80, 160, 300, 300] {
+            let entry = schedule_retry_in(&mut retry, &mut attempts, addr, now);
+            assert_eq!(
+                entry.at.saturating_duration_since(now),
+                Duration::from_secs(expected),
+                "неверная пауза перед попыткой"
+            );
+            // promote_retries удаляет запись из очереди, но не трогает серию.
+            retry.remove(&addr);
+            now += Duration::from_millis(1);
+        }
+        // Успешная регистрация сбрасывает серию — следующая неудача снова 5 с.
+        attempts.remove(&addr);
+        let entry = schedule_retry_in(&mut retry, &mut attempts, addr, now);
+        assert_eq!(
+            entry.at.saturating_duration_since(now),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn bounded_addr_set_evicts_oldest_instead_of_clearing() {
+        let mut set = BoundedAddrSet::new(2);
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let c: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        let d: SocketAddr = "127.0.0.1:4".parse().unwrap();
+        assert!(set.insert(a));
+        assert!(set.insert(b));
+        assert!(!set.insert(a), "повтор не должен менять порядок");
+        assert!(set.insert(c));
+        assert_eq!(set.len(), 2);
+        let items: Vec<SocketAddr> = set.iter().copied().collect();
+        assert_eq!(items, vec![b, c], "самый старый адрес a вытеснен");
+        assert!(set.remove(&b));
+        assert!(set.insert(d));
+        let items: Vec<SocketAddr> = set.iter().copied().collect();
+        assert_eq!(items, vec![c, d]);
     }
 
     #[test]

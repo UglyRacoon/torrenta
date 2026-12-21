@@ -696,6 +696,20 @@ pub struct DiagnosticsDto {
     pub active: usize,
     /// Сколько пиров подключено всего.
     pub peers: usize,
+    /// Установленных соединений по глобальному счётчику.
+    pub connections: usize,
+    /// Исходящих попыток подключения в процессе.
+    pub connecting: usize,
+    /// Глобальный лимит соединений.
+    pub global_max_connections: usize,
+    /// Настроенный темп новых подключений, попыток/с.
+    pub connection_speed: usize,
+    /// Фактических попыток за последнюю секунду.
+    pub dial_attempts_per_sec: usize,
+    /// Всего исходящих попыток с момента запуска.
+    pub dial_attempts_total: u64,
+    /// Суммарная длина очередей кандидатов.
+    pub pending_candidates: usize,
     /// Скорость загрузки, байт/с.
     pub download_bps: u64,
     /// Скорость отдачи, байт/с.
@@ -726,6 +740,13 @@ impl From<torrent_core::Diagnostics> for DiagnosticsDto {
             torrents: diagnostics.torrents,
             active: diagnostics.active,
             peers: diagnostics.peers,
+            connections: diagnostics.connections,
+            connecting: diagnostics.connecting,
+            global_max_connections: diagnostics.global_max_connections,
+            connection_speed: diagnostics.connection_speed,
+            dial_attempts_per_sec: diagnostics.dial_attempts_per_sec,
+            dial_attempts_total: diagnostics.dial_attempts_total,
+            pending_candidates: diagnostics.pending_candidates,
             download_bps: diagnostics.download_bps,
             upload_bps: diagnostics.upload_bps,
             uptime_secs: diagnostics.uptime_secs,
@@ -1320,6 +1341,13 @@ mod tests {
             torrents: 3,
             active: 1,
             peers: 7,
+            connections: 8,
+            connecting: 2,
+            global_max_connections: 400,
+            connection_speed: 10,
+            dial_attempts_per_sec: 4,
+            dial_attempts_total: 120,
+            pending_candidates: 56,
             download_bps: 1024,
             upload_bps: 128,
             uptime_secs: 600,
@@ -1347,6 +1375,13 @@ mod tests {
             "torrents",
             "active",
             "peers",
+            "connections",
+            "connecting",
+            "global_max_connections",
+            "connection_speed",
+            "dial_attempts_per_sec",
+            "dial_attempts_total",
+            "pending_candidates",
             "download_bps",
             "upload_bps",
             "uptime_secs",
@@ -1355,7 +1390,7 @@ mod tests {
         }
         assert_eq!(
             value.as_object().map(serde_json::Map::len),
-            Some(22),
+            Some(29),
             "лишние или недостающие поля: {value}"
         );
         assert_eq!(value["mapped_external"], "1.2.3.4:5678");

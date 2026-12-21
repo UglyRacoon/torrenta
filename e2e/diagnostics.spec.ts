@@ -21,6 +21,9 @@ test.describe("Диагностика", () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText(/DHT/i).first()).toBeVisible();
     await expect(dialog.getByText(/Обновлени/i).first()).toBeVisible();
+    // 1.9.5: глобальный лимит соединений, попытки в секунду и очередь.
+    await expect(dialog.getByText("Соединения", { exact: true })).toBeVisible();
+    await expect(dialog.getByText(/попыток\/с/).first()).toBeVisible();
     // Строка обновлений говорит словами одно из трёх: доступна новая версия,
     // установлена последняя или проверка недоступна.
     await expect(

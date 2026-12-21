@@ -172,6 +172,7 @@ export function openDiagnostics(): void {
 
   // Торренты и скорости.
   const torrents = diagRow("Торренты");
+  const connections = diagRow("Соединения");
   const speed = diagRow("Скорости");
   const uptime = diagRow("Аптайм");
 
@@ -187,7 +188,7 @@ export function openDiagnostics(): void {
     stamp,
     diagGroup("Сеть", [port, dht, dhtPort, dhtNodes, pex, webSeeds, proxy, mapping]),
     diagGroup("Расписание и лимиты", [schedule, scheduleNow, limits, sequential]),
-    diagGroup("Торренты и пиры", [torrents, speed, uptime]),
+    diagGroup("Торренты и пиры", [torrents, connections, speed, uptime]),
     diagGroup("Обновления", [updates, version]),
     diagGroup("Данные", [dataDir, portable]),
     errorEl,
@@ -250,6 +251,10 @@ export function openDiagnostics(): void {
 
     torrents.set(
       `${fmtCount(data.torrents)} · ${fmtCount(data.active)} активных · ${fmtCount(data.peers)} пиров`,
+    );
+    connections.set(
+      `${fmtCount(data.connections)} / ${fmtCount(data.global_max_connections)} · подключается ${fmtCount(data.connecting)} · ${fmtCount(data.dial_attempts_per_sec)} попыток/с (лимит ${fmtCount(data.connection_speed)}) · очередь ${fmtCount(data.pending_candidates)}`,
+      data.connections >= data.global_max_connections ? "warn" : undefined,
     );
     speed.set(`приём ${fmtRate(data.download_bps)} · отдача ${fmtRate(data.upload_bps)}`);
     uptime.set(uptimeText(data.uptime_secs));

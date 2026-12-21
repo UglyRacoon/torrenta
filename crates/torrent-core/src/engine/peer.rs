@@ -20,7 +20,12 @@ use crate::mse;
 use crate::wire::{Handshake, Message, HANDSHAKE_LEN};
 
 /// Таймаут установки TCP-соединения.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+///
+/// Полуоткрытый SYN столько же живёт в conntrack роутера; 5 секунд — разумный
+/// компромисс для медленного WAN и не копит тысячи записей.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Таймаут uTP-попытки (SYN + первый ответ пира).
+const UTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Таймаут ожидания данных от пира.
 /// Сколько ждём отправки сообщения, прежде чем признать пира нечитающим.
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -41,9 +46,9 @@ const OUR_UT_METADATA: u8 = 1;
 /// номер, который объявил сам пир, — он приходит в его `m`-словаре.
 const OUR_UT_PEX: u8 = 2;
 /// Как часто отправляем пиру дифф списка пиров.
-const PEX_INTERVAL: Duration = Duration::from_secs(60);
+const PEX_INTERVAL: Duration = Duration::from_secs(120);
 /// Сколько адресов максимум отдаём в одном PEX-сообщении.
-const PEX_MAX_ADDRESSES: usize = 50;
+const PEX_MAX_ADDRESSES: usize = 20;
 /// Предельный размер метаданных, который принимаем от пира.
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 /// Размер куска метаданных по BEP 9.
@@ -107,7 +112,7 @@ pub(crate) async fn connect(runtime: Arc<Runtime>, addr: SocketAddr) {
         )
     };
     if !matches!(mode, EncryptionMode::Disabled) {
-        let Some(stream) = open_base(proxy.as_ref(), addr, utp).await else {
+        let Some(stream) = open_base(proxy.as_ref(), addr, utp, &runtime.env.utp_out).await else {
             runtime.candidate_failed(addr);
             return;
         };
@@ -134,7 +139,7 @@ pub(crate) async fn connect(runtime: Arc<Runtime>, addr: SocketAddr) {
             }
         }
     }
-    let Some(stream) = open_base(proxy.as_ref(), addr, utp).await else {
+    let Some(stream) = open_base(proxy.as_ref(), addr, utp, &runtime.env.utp_out).await else {
         runtime.candidate_failed(addr);
         return;
     };
@@ -149,27 +154,64 @@ trait PeerTransport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerTransport for T {}
 
 /// Открывает соединение: сначала TCP, при неудаче — uTP (BEP 29).
+///
+/// Исключения:
+/// * `ENETUNREACH`/`EHOSTUNREACH` — сеть/хост недоступны, uTP-фолбэк только
+///   добавит ещё один висящий сокет и запись NAT, поэтому сразу назад;
+/// * при настроенном прокси uTP не используется: UDP-туннеля через прокси нет,
+///   прямое UDP-соединение обошло бы прокси и раскрыло бы адрес клиента.
 async fn open_base(
     proxy: Option<&crate::proxy::ProxyConfig>,
     addr: SocketAddr,
     utp: bool,
+    outbound: &crate::utp::OutboundUtp,
 ) -> Option<Box<dyn PeerTransport>> {
-    if let Some(stream) = open_stream(proxy, addr).await {
-        return Some(Box::new(stream));
+    let tcp_error = match open_stream(proxy, addr).await {
+        Ok(stream) => return Some(Box::new(stream)),
+        Err(err) => err,
+    };
+    if is_unreachable(&tcp_error) {
+        return None;
     }
-    if utp {
-        if let Ok(stream) = crate::utp::connect(addr, Duration::from_secs(6)).await {
+    if utp && proxy.is_none() {
+        if let Ok(stream) = outbound.connect(addr, UTP_CONNECT_TIMEOUT).await {
             return Some(Box::new(stream));
         }
     }
     None
 }
 
+/// Ошибка означает «сеть или хост недоступны» (а не закрытый порт/таймаут).
+fn is_unreachable(err: &std::io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        // WSAENETUNREACH / WSAEHOSTUNREACH.
+        matches!(code, 10051 | 10065)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // ENETUNREACH / EHOSTUNREACH.
+        matches!(code, 101 | 113)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(code, 51 | 65)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = code;
+        false
+    }
+}
+
 /// Открывает TCP-соединение (напрямую или через прокси) с таймаутом.
 async fn open_stream(
     proxy: Option<&crate::proxy::ProxyConfig>,
     addr: SocketAddr,
-) -> Option<TcpStream> {
+) -> std::io::Result<TcpStream> {
     let result = match proxy {
         Some(proxy) => {
             tokio::time::timeout(CONNECT_TIMEOUT, crate::proxy::connect(proxy, addr)).await
@@ -177,8 +219,11 @@ async fn open_stream(
         None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await,
     };
     match result {
-        Ok(Ok(stream)) => Some(stream),
-        _ => None,
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "таймаут подключения",
+        )),
     }
 }
 
@@ -876,4 +921,59 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
         return Err("таймаут обмена метаданными".to_string());
     }
     Ok(deadline - now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_configured_disables_utp_fallback_bypass() {
+        // Прокси-порт закрыт, а uTP-пир доступен напрямую. При настроенном
+        // прокси движок не должен обходить его прямым UDP-подключением.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("порт прокси");
+        let proxy_addr = listener.local_addr().expect("адрес прокси");
+        drop(listener);
+        let proxy = crate::proxy::ProxyConfig::parse(&format!("http://{proxy_addr}"))
+            .expect("прокси-спецификация");
+        let (utp_addr, _incoming) =
+            crate::utp::UtpListener::start("127.0.0.1:0".parse().expect("loopback"))
+                .await
+                .expect("uTP-слушатель");
+        let outbound = crate::utp::OutboundUtp::default();
+
+        let opened = open_base(Some(&proxy), utp_addr, true, &outbound).await;
+        assert!(opened.is_none(), "через закрытый прокси соединения нет");
+        assert!(
+            outbound
+                .local_addr()
+                .await
+                .expect("проверка сокета")
+                .is_none(),
+            "uTP-сокет не должен создаваться в обход прокси"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_unreachable_skips_utp_fallback() {
+        // Сырой код ENETUNREACH/EHOSTUNREACH классифицируется как
+        // недоступность сети — без второго висящего сокета uTP.
+        #[cfg(windows)]
+        let code = 10051;
+        #[cfg(target_os = "linux")]
+        let code = 101;
+        #[cfg(target_os = "macos")]
+        let code = 51;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let code = -1;
+        if code > 0 {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(is_unreachable(&err));
+        }
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(
+            !is_unreachable(&refused),
+            "закрытый порт — не недоступность сети"
+        );
+    }
 }

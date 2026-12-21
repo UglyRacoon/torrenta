@@ -122,6 +122,10 @@ export interface GlobalTotals {
 export interface SettingsDto {
   download_dir: string;
   max_peers: number;
+  /** Общий лимит соединений с пирами на весь клиент (1..=2000). */
+  global_max_connections: number;
+  /** Темп новых исходящих подключений на весь клиент, попыток/с (1..=100). */
+  connection_speed: number;
   download_limit_kib: number;
   upload_limit_kib: number;
   listen_port: number;
@@ -217,6 +221,17 @@ export interface DiagnosticsDto {
   torrents: number;
   active: number;
   peers: number;
+  /** Установленных соединений по глобальному счётчику. */
+  connections: number;
+  /** Исходящих попыток подключения в процессе. */
+  connecting: number;
+  global_max_connections: number;
+  connection_speed: number;
+  /** Фактических попыток подключения за последнюю секунду. */
+  dial_attempts_per_sec: number;
+  dial_attempts_total: number;
+  /** Суммарная длина очередей кандидатов на подключение. */
+  pending_candidates: number;
   download_bps: number;
   upload_bps: number;
   uptime_secs: number;

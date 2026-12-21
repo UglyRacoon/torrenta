@@ -21,10 +21,17 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
 /// Число пиров на торрент по умолчанию (совпадает с `EngineConfig::default()`).
 ///
-/// Раньше здесь было 50, и это упирало скорость в потолок: при одном куске на
-/// пира десяток медленных соединений не разгонял торрент, даже когда трекер
-/// отдавал сотни адресов. 200 — как у libtorrent по умолчанию на торрент.
-pub const DEFAULT_MAX_PEERS: u32 = 200;
+/// 100 — компромисс: достаточно для скорости, но не держит по 200 сокетов на
+/// каждый из десятков торрентов. Верхняя граница — 500.
+pub const DEFAULT_MAX_PEERS: u32 = 100;
+/// Глобальный лимит соединений клиента (все торренты вместе).
+pub const DEFAULT_GLOBAL_MAX_CONNECTIONS: u32 = 400;
+/// Верхняя граница глобального лимита соединений.
+pub const MAX_GLOBAL_CONNECTIONS: u32 = 2000;
+/// Сколько новых исходящих подключений в секунду по умолчанию.
+pub const DEFAULT_CONNECTION_SPEED: u32 = 10;
+/// Верхняя граница темпа новых подключений, попыток/с.
+pub const MAX_CONNECTION_SPEED: u32 = 100;
 /// Прежнее значение по умолчанию — для миграции уже установленных клиентов.
 ///
 /// До 1.8.0 умолчанием было 50, и ровно это число попадало в `settings.json`
@@ -84,6 +91,10 @@ pub struct SettingsDto {
     pub download_dir: String,
     /// Максимальное число пиров на торрент (1..=500).
     pub max_peers: u32,
+    /// Общий лимит соединений с пирами на весь клиент (1..=2000).
+    pub global_max_connections: u32,
+    /// Темп новых исходящих подключений на весь клиент, попыток/с (1..=100).
+    pub connection_speed: u32,
     /// Сколько торрентов одновременно могут скачиваться (0..=100, `0` — без
     /// ограничения). Остальные ждут в очереди с состоянием «В очереди».
     pub max_active_downloads: u32,
@@ -229,6 +240,8 @@ impl std::hash::Hash for SettingsDto {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.download_dir.hash(state);
         self.max_peers.hash(state);
+        self.global_max_connections.hash(state);
+        self.connection_speed.hash(state);
         self.max_active_downloads.hash(state);
         self.max_active_seeds.hash(state);
         self.download_limit_kib.hash(state);
@@ -275,8 +288,10 @@ impl Default for SettingsDto {
         Self {
             download_dir: String::new(),
             max_peers: DEFAULT_MAX_PEERS,
-            max_active_downloads: 0,
-            max_active_seeds: 0,
+            global_max_connections: DEFAULT_GLOBAL_MAX_CONNECTIONS,
+            connection_speed: DEFAULT_CONNECTION_SPEED,
+            max_active_downloads: 5,
+            max_active_seeds: 5,
             download_limit_kib: 0,
             upload_limit_kib: 0,
             listen_port: 0,
@@ -336,6 +351,8 @@ impl SettingsDto {
         self.download_dir = self.download_dir.trim().to_string();
         self.watch_dir = self.watch_dir.trim().to_string();
         self.max_peers = clamp_peers(self.max_peers);
+        self.global_max_connections = self.global_max_connections.clamp(1, MAX_GLOBAL_CONNECTIONS);
+        self.connection_speed = self.connection_speed.clamp(1, MAX_CONNECTION_SPEED);
         self.max_active_downloads = clamp_active(self.max_active_downloads);
         self.max_active_seeds = clamp_active(self.max_active_seeds);
         self.download_limit_kib = clamp_rate(self.download_limit_kib);
@@ -595,6 +612,8 @@ pub fn to_engine_config(dto: &SettingsDto) -> EngineConfig {
         encryption: dto.encryption,
         utp: dto.utp,
         max_peers_per_torrent: dto.max_peers as usize,
+        global_max_connections: dto.global_max_connections as usize,
+        connection_speed: dto.connection_speed as usize,
         download_limit_kib: dto.download_limit_kib,
         upload_limit_kib: dto.upload_limit_kib,
         listen_port: dto.listen_port,
@@ -635,6 +654,12 @@ pub fn from_engine_config(config: &EngineConfig, theme: &str, auto_shutdown: boo
         max_peers: u32::try_from(config.max_peers_per_torrent)
             .unwrap_or(MAX_PEERS_LIMIT)
             .clamp(1, MAX_PEERS_LIMIT),
+        global_max_connections: u32::try_from(config.global_max_connections)
+            .unwrap_or(MAX_GLOBAL_CONNECTIONS)
+            .clamp(1, MAX_GLOBAL_CONNECTIONS),
+        connection_speed: u32::try_from(config.connection_speed)
+            .unwrap_or(MAX_CONNECTION_SPEED)
+            .clamp(1, MAX_CONNECTION_SPEED),
         download_limit_kib: clamp_rate(config.download_limit_kib),
         upload_limit_kib: clamp_rate(config.upload_limit_kib),
         listen_port: config.listen_port,
@@ -898,6 +923,8 @@ mod tests {
         SettingsDto {
             download_dir: "C:\\Torrents".to_string(),
             max_peers: 80,
+            global_max_connections: 320,
+            connection_speed: 15,
             max_active_downloads: 4,
             max_active_seeds: 2,
             download_limit_kib: 4096,
@@ -944,8 +971,13 @@ mod tests {
     fn defaults_are_sane() {
         let dto = SettingsDto::default();
         assert_eq!(dto.max_peers, DEFAULT_MAX_PEERS);
-        assert_eq!(dto.max_active_downloads, 0);
-        assert_eq!(dto.max_active_seeds, 0);
+        assert_eq!(dto.max_peers, 100);
+        assert_eq!(dto.global_max_connections, DEFAULT_GLOBAL_MAX_CONNECTIONS);
+        assert_eq!(dto.global_max_connections, 400);
+        assert_eq!(dto.connection_speed, DEFAULT_CONNECTION_SPEED);
+        assert_eq!(dto.connection_speed, 10);
+        assert_eq!(dto.max_active_downloads, 5);
+        assert_eq!(dto.max_active_seeds, 5);
         assert_eq!(dto.download_limit_kib, 0);
         assert_eq!(dto.upload_limit_kib, 0);
         assert_eq!(dto.listen_port, 0);
@@ -976,6 +1008,8 @@ mod tests {
         let mut dto = SettingsDto {
             download_dir: "   C:\\Torrents   ".to_string(),
             max_peers: 0,
+            global_max_connections: u32::MAX,
+            connection_speed: u32::MAX,
             max_active_downloads: u32::MAX,
             max_active_seeds: MAX_ACTIVE_LIMIT + 1,
             download_limit_kib: u32::MAX,
@@ -1018,6 +1052,8 @@ mod tests {
         assert_eq!(dto.download_dir, "C:\\Torrents");
         assert_eq!(dto.watch_dir, "C:\\Torrents\\watch");
         assert_eq!(dto.max_peers, 1);
+        assert_eq!(dto.global_max_connections, MAX_GLOBAL_CONNECTIONS);
+        assert_eq!(dto.connection_speed, MAX_CONNECTION_SPEED);
         assert_eq!(dto.max_active_downloads, MAX_ACTIVE_LIMIT);
         assert_eq!(dto.max_active_seeds, MAX_ACTIVE_LIMIT);
         assert_eq!(dto.download_limit_kib, MAX_RATE_LIMIT_KIB);
@@ -1163,6 +1199,8 @@ mod tests {
         let config = to_engine_config(&dto);
         assert_eq!(config.download_dir, PathBuf::from("C:\\Torrents"));
         assert_eq!(config.max_peers_per_torrent, 80);
+        assert_eq!(config.global_max_connections, 320);
+        assert_eq!(config.connection_speed, 15);
         assert_eq!(config.download_limit_kib, 4096);
         assert_eq!(config.upload_limit_kib, 512);
         assert_eq!(config.listen_port, 51413);
@@ -1202,6 +1240,8 @@ mod tests {
         let config = EngineConfig {
             download_dir: PathBuf::from("D:\\Torrents"),
             max_peers_per_torrent: usize::MAX,
+            global_max_connections: usize::MAX,
+            connection_speed: usize::MAX,
             download_limit_kib: u32::MAX,
             upload_limit_kib: MAX_RATE_LIMIT_KIB + 1,
             listen_port: 0,
@@ -1213,6 +1253,8 @@ mod tests {
         };
         let dto = from_engine_config(&config, "unknown", false);
         assert_eq!(dto.max_peers, MAX_PEERS_LIMIT);
+        assert_eq!(dto.global_max_connections, MAX_GLOBAL_CONNECTIONS);
+        assert_eq!(dto.connection_speed, MAX_CONNECTION_SPEED);
         assert_eq!(dto.max_active_downloads, MAX_ACTIVE_LIMIT);
         assert_eq!(dto.max_active_seeds, MAX_ACTIVE_LIMIT);
         assert_eq!(dto.download_limit_kib, MAX_RATE_LIMIT_KIB);
@@ -1475,7 +1517,12 @@ mod tests {
 
     #[test]
     fn zero_active_limits_are_unlimited() {
-        let dto = SettingsDto::default().normalized();
+        let dto = SettingsDto {
+            max_active_downloads: 0,
+            max_active_seeds: 0,
+            ..SettingsDto::default()
+        }
+        .normalized();
         assert_eq!(dto.max_active_downloads, 0);
         assert_eq!(dto.max_active_seeds, 0);
         let config = to_engine_config(&dto);
@@ -1528,13 +1575,15 @@ mod tests {
         );
         assert_eq!(loaded.max_peers, 60);
         assert_eq!(
-            loaded.max_active_downloads, 0,
-            "старый settings.json означает «без ограничения загрузок»"
+            loaded.max_active_downloads, 5,
+            "старый settings.json без поля получает новый дефолт 5"
         );
         assert_eq!(
-            loaded.max_active_seeds, 0,
-            "старый settings.json означает «без ограничения раздач»"
+            loaded.max_active_seeds, 5,
+            "старый settings.json без поля получает новый дефолт 5"
         );
+        assert_eq!(loaded.global_max_connections, 400);
+        assert_eq!(loaded.connection_speed, 10);
         assert_eq!(loaded.upload_limit_kib, 100);
         assert!(loaded.seed_after_complete);
         assert_eq!(loaded.theme, "dark");
@@ -1823,6 +1872,8 @@ mod tests {
             "max_active_downloads",
             "max_active_seeds",
             "max_peers",
+            "connection_speed",
+            "global_max_connections",
             "notify_on_complete",
             "pex",
             "port_mapping",
@@ -2058,6 +2109,50 @@ mod tests {
             .expect("JSON с явным лимитом должен создаваться");
         let loaded = load(&path, Path::new("C:\\Fallback"));
         assert_eq!(loaded.max_peers, 128);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_peers_limit_is_the_same_in_settings_and_engine() {
+        for peers in [1u32, 200, 500] {
+            let dto = SettingsDto {
+                max_peers: peers,
+                ..SettingsDto::default()
+            }
+            .normalized();
+            let config = to_engine_config(&dto);
+            assert_eq!(
+                config.max_peers_per_torrent, peers as usize,
+                "движок не должен молча резать {peers} до 200"
+            );
+            let back = from_engine_config(&config, "dark", false);
+            assert_eq!(back.max_peers, peers);
+        }
+        let too_big = SettingsDto {
+            max_peers: 501,
+            ..SettingsDto::default()
+        }
+        .normalized();
+        assert_eq!(too_big.max_peers, 500);
+    }
+
+    #[test]
+    fn legacy_explicit_zero_active_limits_are_preserved() {
+        // Явные 0 в старом файле — осознанное «без ограничения», миграция
+        // обязана их сохранить; новые умолчания 5 получают только отсутствующие поля.
+        let dir = test_dir("active-legacy-zero");
+        let path = settings_path(&dir);
+        fs::write(
+            &path,
+            br#"{"download_dir":"C:\\Other","max_peers":50,"max_active_downloads":0,"max_active_seeds":0}"#,
+        )
+        .expect("старый JSON должен создаваться");
+        let loaded = load(&path, Path::new("C:\\Fallback"));
+        assert_eq!(loaded.max_peers, DEFAULT_MAX_PEERS);
+        assert_eq!(loaded.max_active_downloads, 0);
+        assert_eq!(loaded.max_active_seeds, 0);
+        assert_eq!(loaded.global_max_connections, 400);
+        assert_eq!(loaded.connection_speed, 10);
         let _ = fs::remove_dir_all(&dir);
     }
 

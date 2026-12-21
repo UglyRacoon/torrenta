@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, OnceCell};
 
 /// Версия протокола uTP.
 const VERSION: u8 = 1;
@@ -761,105 +761,200 @@ impl UtpListener {
     }
 }
 
-/// Исходящее uTP-соединение: SYN, ожидание ответа, затем `UtpStream`.
-pub async fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<UtpStream> {
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-    // Соединение не «подключаем»: иначе `send_to` на подключённом UDP-сокете
-    // возвращает ошибку, а драйвер шлёт пакеты именно через `send_to`.
-    let local_id = rand::random::<u16>() | 1;
-    let syn = Packet {
-        kind: ST_SYN,
-        connection_id: local_id,
-        timestamp_us: now_us(),
-        timestamp_diff_us: 0,
-        wnd_size: RECEIVE_WINDOW as u32,
-        seq_nr: 1,
-        ack_nr: 0,
-        payload: Vec::new(),
-    };
-    socket.send_to(&syn.encode(), addr).await?;
-    let deadline = Instant::now() + timeout;
-    let mut buffer = [0u8; 1600];
-    let mut last_syn = Instant::now();
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "uTP: пир не ответил на SYN",
-            ));
-        }
-        // SYN теряется так же, как данные: без повторов соединение не
-        // установится на канале с потерями.
-        if last_syn.elapsed() >= Duration::from_millis(500) {
-            socket.send_to(&syn.encode(), addr).await?;
-            last_syn = Instant::now();
-        }
-        let received = tokio::time::timeout(remaining.min(Duration::from_millis(500)), async {
-            let (read, _) = socket.recv_from(&mut buffer).await?;
-            Ok::<_, io::Error>(Packet::decode(&buffer[..read]))
-        })
-        .await;
-        let Ok(Ok(maybe_packet)) = received else {
-            continue;
-        };
-        let Some(packet) = maybe_packet else {
-            continue;
-        };
-        if packet.kind == ST_RESET {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "uTP: пир сбросил соединение",
-            ));
-        }
-        if packet.kind == ST_STATE && packet.ack_nr == 1 {
-            let (tx, rx) = mpsc::channel(256);
-            let shared: Shared = Arc::new(Mutex::new(ConnState::default()));
-            let alive = Arc::new(AtomicBool::new(true));
-            let notify = Arc::new(Notify::new());
-            let write_wake = Arc::new(Notify::new());
-            let stream = UtpStream {
-                addr,
-                state: shared.clone(),
-                alive: alive.clone(),
-                write_wake: write_wake.clone(),
-            };
-            let driver = Driver::new(
-                socket.clone(),
-                addr,
-                local_id,
-                shared,
-                alive,
-                notify,
-                write_wake,
-                rx,
-            );
-            // Приём пакетов для исходящего соединения: сокет один, и читать его
-            // должен отдельный цикл, иначе ответы пира никто не увидит.
-            let rx_socket = socket.clone();
-            let rx_tx = tx.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1600];
-                while let Ok((read, _)) = rx_socket.recv_from(&mut buf).await {
-                    if let Some(packet) = Packet::decode(&buf[..read]) {
-                        if rx_tx.send(packet).await.is_err() {
-                            break;
-                        }
-                    }
+/// Как часто повторяем SYN, пока пир не ответил.
+const SYN_RETRY: Duration = Duration::from_millis(1_000);
+
+/// Ключ маршрутизации пакета на общем исходящем UDP-сокете.
+type OutboundKey = (SocketAddr, u16);
+
+/// Один UDP-сокет на все исходящие uTP-попытки и соединения клиента.
+///
+/// Демультиплексор получает пакеты с сокета и раскладывает их по маршрутам
+/// `(адрес пира, connection_id)`. Это один NAT-маппинг и один эфемерный порт
+/// на весь клиент вместо нового `UdpSocket::bind` на каждую попытку.
+struct OutboundSocket {
+    socket: Arc<UdpSocket>,
+    routes: Arc<Mutex<HashMap<OutboundKey, mpsc::Sender<Packet>>>>,
+}
+
+impl OutboundSocket {
+    async fn start() -> io::Result<Arc<Self>> {
+        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let routes: Arc<Mutex<HashMap<OutboundKey, mpsc::Sender<Packet>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let this = Arc::new(Self {
+            socket: socket.clone(),
+            routes: routes.clone(),
+        });
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1600];
+            loop {
+                let Ok((read, addr)) = socket.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                let Some(packet) = Packet::decode(&buffer[..read]) else {
+                    continue;
+                };
+                let key = (addr, packet.connection_id);
+                let sender = routes.lock().ok().and_then(|map| map.get(&key).cloned());
+                if let Some(tx) = sender {
+                    // Не блокируем общий демультиплексор одним медленным
+                    // соединением: переполненный канал просто теряет пакет,
+                    // как и обычная UDP-очередь.
+                    let _ = tx.try_send(packet);
                 }
-            });
-            tokio::spawn(async move {
-                // Первый ответ уже получен; переотправленный SYN подтвердим
-                // повторным STATE, чтобы пир гарантированно открыл окно.
-                let state = driver.packet(ST_STATE, 1, 1, Vec::new());
-                driver.send(state).await;
-                // Пакеты, пришедшие до создания канала, не теряем.
-                let _ = tx.send(packet).await;
-                driver.run().await;
-            });
-            return Ok(stream);
+            }
+        });
+        Ok(this)
+    }
+
+    fn drop_route(&self, key: OutboundKey) {
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.remove(&key);
         }
     }
+}
+
+/// Снимает маршрут исходящего соединения при любом выходе из попытки.
+struct RouteGuard {
+    socket: Arc<OutboundSocket>,
+    key: OutboundKey,
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        self.socket.drop_route(self.key);
+    }
+}
+
+/// Общий пул исходящих uTP-соединений: один UDP-сокет на менеджер.
+///
+/// Сокет создаётся лениво при первом исходящем uTP-подключении; все торренты
+/// и попытки используют его совместно.
+#[derive(Clone, Default)]
+pub struct OutboundUtp {
+    cell: Arc<OnceCell<Arc<OutboundSocket>>>,
+}
+
+impl OutboundUtp {
+    async fn socket(&self) -> io::Result<Arc<OutboundSocket>> {
+        self.cell
+            .get_or_try_init(|| async { OutboundSocket::start().await })
+            .await
+            .cloned()
+    }
+
+    /// Локальный адрес общего исходящего сокета, если он уже создан.
+    pub async fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        match self.cell.get() {
+            Some(socket) => Ok(Some(socket.socket.local_addr()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Исходящее uTP-соединение через общий сокет: SYN, ожидание ответа,
+    /// затем `UtpStream`.
+    pub async fn connect(&self, addr: SocketAddr, timeout: Duration) -> io::Result<UtpStream> {
+        let socket = self.socket().await?;
+        let (local_id, key, tx, mut rx) = loop {
+            let local_id = rand::random::<u16>() | 1;
+            let key = (addr, local_id);
+            let mut routes = socket.routes.lock().unwrap_or_else(|err| err.into_inner());
+            if routes.contains_key(&key) {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel(256);
+            routes.insert(key, tx.clone());
+            break (local_id, key, tx, rx);
+        };
+        let guard = RouteGuard {
+            socket: socket.clone(),
+            key,
+        };
+        let syn = Packet {
+            kind: ST_SYN,
+            connection_id: local_id,
+            timestamp_us: now_us(),
+            timestamp_diff_us: 0,
+            wnd_size: RECEIVE_WINDOW as u32,
+            seq_nr: 1,
+            ack_nr: 0,
+            payload: Vec::new(),
+        };
+        socket.socket.send_to(&syn.encode(), addr).await?;
+        let deadline = Instant::now() + timeout;
+        let mut last_syn = Instant::now();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "uTP: пир не ответил на SYN",
+                ));
+            }
+            if last_syn.elapsed() >= SYN_RETRY {
+                socket.socket.send_to(&syn.encode(), addr).await?;
+                last_syn = Instant::now();
+            }
+            let received =
+                tokio::time::timeout(remaining.min(Duration::from_millis(250)), rx.recv()).await;
+            let packet = match received {
+                Err(_) => continue,
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "uTP: маршрут попытки закрыт",
+                    ))
+                }
+                Ok(Some(packet)) => packet,
+            };
+            if packet.kind == ST_RESET {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "uTP: пир сбросил соединение",
+                ));
+            }
+            if packet.kind == ST_STATE && packet.ack_nr == 1 {
+                let shared: Shared = Arc::new(Mutex::new(ConnState::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                let notify = Arc::new(Notify::new());
+                let write_wake = Arc::new(Notify::new());
+                let stream = UtpStream {
+                    addr,
+                    state: shared.clone(),
+                    alive: alive.clone(),
+                    write_wake: write_wake.clone(),
+                };
+                let driver = Driver::new(
+                    socket.socket.clone(),
+                    addr,
+                    local_id,
+                    shared,
+                    alive,
+                    notify,
+                    write_wake,
+                    rx,
+                );
+                tokio::spawn(async move {
+                    // Первый ответ уже получен; подтверждаем состояние и
+                    // отдаём пакет драйверу. Маршрут живёт до конца драйвера.
+                    let state = driver.packet(ST_STATE, 1, 1, Vec::new());
+                    driver.send(state).await;
+                    let _ = tx.send(packet).await;
+                    driver.run().await;
+                    drop(guard);
+                });
+                return Ok(stream);
+            }
+        }
+    }
+}
+
+/// Исходящее uTP-соединение с отдельным (не общим) сокетом.
+///
+/// Удобно для одиночных тестов и утилит; движок использует [`OutboundUtp`].
+pub async fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<UtpStream> {
+    OutboundUtp::default().connect(addr, timeout).await
 }
 
 #[cfg(test)]
@@ -939,6 +1034,45 @@ mod tests {
         assert_eq!(&answer, b"world");
         client.shutdown().await.ok();
         let _ = tokio::time::timeout(Duration::from_secs(3), wait_accept).await;
+    }
+
+    #[tokio::test]
+    async fn outbound_connections_share_one_udp_socket() {
+        let (addr, mut incoming) = UtpListener::start("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("слушатель uTP");
+        let outbound = OutboundUtp::default();
+        let _first = outbound
+            .connect(addr, Duration::from_secs(3))
+            .await
+            .expect("первое исходящее uTP-соединение");
+        let first_in = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+            .await
+            .expect("слушатель не завис")
+            .expect("первое входящее");
+        let _second = outbound
+            .connect(addr, Duration::from_secs(3))
+            .await
+            .expect("второе исходящее uTP-соединение");
+        let second_in = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+            .await
+            .expect("слушатель не завис")
+            .expect("второе входящее");
+        let local = outbound
+            .local_addr()
+            .await
+            .expect("адрес общего сокета")
+            .expect("сокет уже создан");
+        assert_eq!(
+            first_in.peer_addr().port(),
+            local.port(),
+            "первое соединение должно идти с общего сокета"
+        );
+        assert_eq!(
+            first_in.peer_addr(),
+            second_in.peer_addr(),
+            "оба соединения обязаны использовать один локальный UDP-порт"
+        );
     }
 
     #[tokio::test]
