@@ -71,6 +71,9 @@ pub struct Storage {
     root: PathBuf,
     slots: Vec<Slot>,
     total_length: u64,
+    /// Файлы закрыты перед удалением торрента: дескрипторы отпущены, новые
+    /// операции чтения/записи и повторное открытие запрещены.
+    closed: bool,
 }
 
 impl Storage {
@@ -105,6 +108,7 @@ impl Storage {
             root: root.to_path_buf(),
             slots,
             total_length: offset,
+            closed: false,
         })
     }
 
@@ -128,6 +132,7 @@ impl Storage {
             root: root.to_path_buf(),
             slots,
             total_length: offset,
+            closed: false,
         })
     }
 
@@ -146,8 +151,43 @@ impl Storage {
         self.slots.iter().map(|s| s.path.clone()).collect()
     }
 
+    /// Закрыт ли Storage (дескрипторы файлов отпущены перед удалением).
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn ensure_open(&self) -> io::Result<()> {
+        if self.closed {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "файлы торрента закрыты",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Закрывает все файлы и возвращает их пути для удаления.
+    ///
+    /// Вызывается при удалении торрента: пока дескрипторы открыты (даже с
+    /// FILE_SHARE_DELETE на Windows), RemoveFile лишь помечает файл удалённым,
+    /// а место на диске не освобождается до закрытия последнего дескриптора —
+    /// которое могло не наступить до выхода из клиента. Идемпотентно.
+    pub(crate) fn close_files(&mut self) -> Vec<PathBuf> {
+        if self.closed {
+            return Vec::new();
+        }
+        let paths = self.paths();
+        // `clear()` дропает каждый Slot вместе с File — дескрипторы ОС
+        // закрываются синхронно до возврата из метода.
+        self.slots.clear();
+        self.closed = true;
+        paths
+    }
+
     /// Пишет данные по глобальному смещению торрента, разбивая запись по файлам.
     pub fn write_at(&self, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+        self.ensure_open()?;
         if offset + data.len() as u64 > self.total_length {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -178,6 +218,7 @@ impl Storage {
 
     /// Читает диапазон по глобальному смещению торрента.
     pub fn read_at(&self, mut offset: u64, mut len: usize) -> io::Result<Vec<u8>> {
+        self.ensure_open()?;
         let mut out = Vec::with_capacity(len);
         while len > 0 {
             let slot = match self.slot_at(offset) {
@@ -203,6 +244,9 @@ impl Storage {
     /// Освобождённые файлы (только для чтения) пропускаются: синхронизировать
     /// нечего, а `sync_data` на дескрипторе без права записи на Windows падает.
     pub fn flush(&self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
         for slot in &self.slots {
             if slot.read_only {
                 continue;
@@ -222,6 +266,9 @@ impl Storage {
     ///
     /// Идемпотентен: повторный вызов ничего не делает.
     pub fn release_writes(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
         // `sync_data()` здесь намеренно НЕ вызывается.
         //
         // Раньше каждый файл принудительно сбрасывался на диск. Очередь
@@ -246,6 +293,7 @@ impl Storage {
     ///
     /// Идемпотентен: если запись уже разрешена, ничего не делает.
     pub fn acquire_writes(&mut self) -> io::Result<()> {
+        self.ensure_open()?;
         for slot in &mut self.slots {
             if !slot.read_only {
                 continue;
@@ -260,7 +308,7 @@ impl Storage {
 
     /// Все файлы открыты только для чтения (запись освобождена).
     pub fn writes_released(&self) -> bool {
-        self.slots.iter().all(|slot| slot.read_only)
+        self.closed || self.slots.iter().all(|slot| slot.read_only)
     }
 
     fn slot_at(&self, offset: u64) -> Option<&Slot> {

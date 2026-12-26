@@ -3023,36 +3023,44 @@ impl TorrentManager {
         let handle = self.find(id).ok_or(EngineError::NotFound(id))?;
         handle.flags.set_removed();
         handle.flags.set_paused(true);
-        if let Some(runtime) = handle.runtime_clone() {
-            let storage = lk(&runtime.storage);
+        // Сначала закрываем дескрипторы файлов, и только потом удаляем их.
+        // Пока Storage держит File (а его может удерживать фоновый рантайм,
+        // сессия или задача проверки), Windows с FILE_SHARE_DELETE лишь
+        // помечает файл удалённым: место на диске не освобождается до выхода
+        // из клиента. `close_files()` дропает все File синхронно и запрещает
+        // поздним задачам заново открыть/пересоздать удалённый файл.
+        let paths = if let Some(runtime) = handle.runtime_clone() {
+            let mut storage = lk(&runtime.storage);
             let _ = storage.flush();
-            if delete_files {
-                let mut removed = Vec::new();
-                for path in storage.paths() {
-                    if std::fs::remove_file(&path).is_ok() {
-                        removed.push(path);
-                    }
-                }
-                prune_empty_parents(&handle.save_dir, &removed);
-            }
+            let paths = storage.close_files();
+            drop(storage);
+            paths
         } else if delete_files {
             if let Some(meta) = rd(&handle.meta).clone() {
-                // Пути берём из раскладки и проверяем `join_safe`: «сырые»
-                // `file.path` из метаданных могли содержать `..` и вывести
-                // удаление за каталог загрузки.
-                let mut removed = Vec::new();
-                for relative in
-                    layout_paths(&meta.info.name, &meta.info.files, handle.content_layout)
-                {
-                    let Ok(path) = crate::storage::join_safe(&handle.save_dir, &relative) else {
-                        continue;
-                    };
-                    if std::fs::remove_file(&path).is_ok() {
-                        removed.push(path);
-                    }
-                }
-                prune_empty_parents(&handle.save_dir, &removed);
+                // У magnet без рантайма дескрипторов нет. Пути берём из
+                // раскладки и проверяем `join_safe`: «сырые» `file.path` из
+                // метаданных могли содержать `..` и вывести удаление за
+                // каталог загрузки.
+                layout_paths(&meta.info.name, &meta.info.files, handle.content_layout)
+                    .into_iter()
+                    .filter_map(|relative| {
+                        crate::storage::join_safe(&handle.save_dir, &relative).ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             }
+        } else {
+            Vec::new()
+        };
+        if delete_files {
+            let mut removed = Vec::new();
+            for path in paths {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed.push(path);
+                }
+            }
+            prune_empty_parents(&handle.save_dir, &removed);
         }
         self.drop_handle(id);
         let _ = self.inner.events.send(EngineEvent::Removed { id });
@@ -4116,5 +4124,81 @@ mod tests {
         assert_eq!(budget.snapshot().attempts, 0);
         // Входящее соединение тоже упирается в общий лимит.
         assert!(!budget.try_register_incoming(1));
+    }
+    /// Минимальный однофайловый .torrent с одним куском на все данные.
+    fn single_file_torrent_bytes(name: &str, data: &[u8]) -> Vec<u8> {
+        use crate::bencode;
+        use crate::bencode::Value;
+        use sha1::{Digest, Sha1};
+
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+        info.insert(b"name".to_vec(), Value::string(name));
+        info.insert(
+            b"piece length".to_vec(),
+            Value::Int(data.len().max(1) as i64),
+        );
+        let digest = Sha1::digest(data);
+        info.insert(b"pieces".to_vec(), Value::Bytes(digest.to_vec()));
+        let mut outer = BTreeMap::new();
+        outer.insert(b"info".to_vec(), Value::Dict(info));
+        bencode::encode(&Value::Dict(outer))
+    }
+
+    #[tokio::test]
+    async fn remove_delete_files_closes_handles_before_deleting() {
+        let temp = tempfile::tempdir().expect("временный каталог");
+        let download_dir = temp.path().join("downloads");
+        let manager = TorrentManager::new(EngineConfig {
+            download_dir: download_dir.clone(),
+            listen_port: 0,
+            dht: false,
+            port_mapping: false,
+            ..EngineConfig::default()
+        });
+        let data = vec![7u8; 128 * 1024];
+        let bytes = single_file_torrent_bytes("payload.bin", &data);
+        let id = manager
+            .add_file(bytes, None)
+            .await
+            .expect("торрент добавляется");
+        let path = download_dir.join("payload.bin");
+        assert!(
+            path.is_file(),
+            "файл торрента должен существовать до удаления"
+        );
+
+        // Держим handle и runtime, как это делают фоновые задачи/сессии: даже
+        // после drop_handle() Storage с дескрипторами остаётся живым.
+        let handle = manager.find(id).expect("handle торрента");
+        let runtime = handle.runtime_clone().expect("рантайм торрента");
+        manager
+            .remove(id, true)
+            .await
+            .expect("удаление торрента с данными");
+
+        assert!(!path.exists(), "файл данных должен быть удалён");
+        {
+            let mut storage = lk(&runtime.storage);
+            assert!(
+                storage.paths().is_empty(),
+                "перед удалением файлов дескрипторы Storage должны быть закрыты"
+            );
+            assert!(
+                storage.read_at(0, 1).is_err(),
+                "закрытое хранилище не должно читать удалённые данные"
+            );
+            assert!(
+                storage.acquire_writes().is_err(),
+                "поздняя задача не должна заново открывать удалённый файл"
+            );
+        }
+        assert!(
+            !path.exists(),
+            "поздняя задача не должна пересоздавать удалённый файл"
+        );
+        drop(handle);
+        drop(runtime);
+        manager.shutdown().await;
     }
 }
